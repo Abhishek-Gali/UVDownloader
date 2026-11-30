@@ -1,0 +1,19 @@
+yt-dlp>=2026.8.19
+ffmpeg-python>=0.2.0
+
+# Native Desktop Studio GUI
+PyQt6>=6.7.0
+
+# Web GUI & REST API Server
+fastapi>=0.100.0
+uvicorn>=0.20.0
+
+# Streaming Portal Sniffing & Series Detection
+playwright>=1.45.0
+curl_cffi>=0.7.0
+beautifulsoup4>=4.12.0
+
+# Keep yt-dlp current. Older builds pick YouTube player clients whose
+# format URLs now return HTTP 403, so downloads fail outright rather
+# than degrading -- 2026.06.09 and 2026.07.04 are both affected.
+# Python 3.10+ is required for these releases.

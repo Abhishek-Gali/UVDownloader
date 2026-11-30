@@ -1,0 +1,16 @@
+services:
+  appsmith:
+    image: index.docker.io/appsmith/appsmith-ce:latest
+    container_name: appsmith
+    ports:
+      - "8080:80"
+      - "8443:443"
+    volumes:
+      - ./appsmith-data:/appsmith-stacks
+    extra_hosts:
+      # Allows Appsmith container to reach the host backend API at host.docker.internal:8000
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+    environment:
+      - APPSMITH_ENCRYPTION_SALT=appsmith_downloader_salt_49823
+      - APPSMITH_ENCRYPTION_PASSWORD=appsmith_downloader_pwd_98231

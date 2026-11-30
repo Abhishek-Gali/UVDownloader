@@ -1,0 +1,456 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="Universal high-speed video, playlist, series and audio downloader studio with real-time telemetry and media player preview.">
+  <title>Universal Video Downloader Studio</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Host+Grotesk:wght@400;500;600&family=Atkinson+Hyperlegible+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="tokens.css">
+  <link rel="stylesheet" href="base.css">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <!-- Top Bar Shell -->
+  <header class="top-bar">
+    <div class="top-bar-inner">
+      <div class="brand-group">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+            <polyline points="7 10 12 15 17 10"></polyline>
+            <line x1="12" y1="15" x2="12" y2="3"></line>
+          </svg>
+        </div>
+        <div class="brand-details">
+          <span class="brand-title">Universal Video Downloader</span>
+          <span class="brand-version">studio v2.0</span>
+        </div>
+        <div class="status-chip" id="engineStatusChip">
+          <span class="status-indicator online" aria-hidden="true"></span>
+          <span id="engineStatusText">engine online</span>
+        </div>
+      </div>
+
+      <nav class="top-actions" aria-label="Quick operations">
+        <button type="button" class="btn btn-outline btn-sm" id="openFolderBtn" title="Open downloads folder in file manager">
+          <svg viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" stroke-width="2" fill="none" aria-hidden="true">
+            <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
+          </svg>
+          <span>Open folder</span>
+        </button>
+        <button type="button" class="btn btn-outline btn-sm" id="cleanupBtn" title="Remove incomplete fragments and orphan files">
+          <svg viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" stroke-width="2" fill="none" aria-hidden="true">
+            <polyline points="3 6 5 6 21 6"></polyline>
+            <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
+          </svg>
+          <span>Clean temp</span>
+        </button>
+        <button type="button" class="btn btn-outline btn-sm" id="toggleConsoleBtn" title="Toggle live execution logs">
+          <svg viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" stroke-width="2" fill="none" aria-hidden="true">
+            <polyline points="4 17 10 11 4 5"></polyline>
+            <line x1="12" y1="19" x2="20" y2="19"></line>
+          </svg>
+          <span>Console</span>
+        </button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="page-shell">
+    <div class="container">
+      <!-- Real-time Storage & Engine Telemetry -->
+      <section class="telemetry-band" aria-label="System telemetry">
+        <div class="telemetry-grid">
+          <div class="telemetry-card">
+            <div class="telemetry-label">Saved media</div>
+            <div class="telemetry-value num" id="metricTotalFiles">0</div>
+            <div class="telemetry-meta" id="metricTotalSize">0 B storage</div>
+          </div>
+          <div class="telemetry-card">
+            <div class="telemetry-label">Available disk</div>
+            <div class="telemetry-value num" id="metricDiskFree">0 GB</div>
+            <div class="telemetry-meta" id="metricDiskPercent">calculating capacity…</div>
+          </div>
+          <div class="telemetry-card">
+            <div class="telemetry-label">Active queue</div>
+            <div class="telemetry-value num" id="metricActiveTasks">0</div>
+            <div class="telemetry-meta">concurrent tasks</div>
+          </div>
+          <div class="telemetry-card">
+            <div class="telemetry-label">Orphan fragments</div>
+            <div class="telemetry-value num" id="metricIncomplete">0</div>
+            <div class="telemetry-meta" id="metricIncompleteLabel">clean cache</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Main Studio Workspace Bento -->
+      <div class="studio-bento">
+        <!-- Left: Download Input & Controls -->
+        <section class="panel studio-controls-panel" aria-labelledby="controlsHeading">
+          <div class="panel-header">
+            <h2 id="controlsHeading" class="panel-title">Target specification</h2>
+            <span class="panel-caption">Single URL, multi-line, or cURL command</span>
+          </div>
+
+          <form id="downloadForm" class="controls-form">
+            <!-- Target URL Input -->
+            <div class="form-block">
+              <label for="urlInput" class="form-label">Media source URLs</label>
+              <div class="input-shell">
+                <textarea
+                  id="urlInput"
+                  name="urls"
+                  class="control-textarea"
+                  rows="3"
+                  placeholder="Paste YouTube, TikTok, Vimeo, Twitch, AniWatch, or m3u8 stream URLs…"
+                  required
+                ></textarea>
+              </div>
+              <div class="input-meta-row">
+                <span class="url-count-indicator" id="urlCountDisplay">0 items detected</span>
+                <div class="btn-group-sm">
+                  <button type="button" class="btn btn-ghost btn-sm" id="pasteClipboardBtn">
+                    <svg viewBox="0 0 24 24" width="13" height="13" stroke="currentColor" stroke-width="2" fill="none" aria-hidden="true">
+                      <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"></path>
+                      <rect x="8" y="2" width="8" height="4" rx="1" ry="1"></rect>
+                    </svg>
+                    <span>Paste</span>
+                  </button>
+                  <button type="button" class="btn btn-ghost btn-sm" id="clearInputBtn">
+                    <span>Clear</span>
+                  </button>
+                  <button type="button" class="btn btn-outline btn-sm" id="probeSeriesBtn">
+                    <svg viewBox="0 0 24 24" width="13" height="13" stroke="currentColor" stroke-width="2" fill="none" aria-hidden="true">
+                      <circle cx="11" cy="11" r="8"></circle>
+                      <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+                    </svg>
+                    <span>Probe series</span>
+                  </button>
+                  <button type="button" class="btn btn-outline btn-sm" id="inspectFormatsBtn">
+                    <span>Inspect formats</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Series & Multi-Episode Detection Panel (Revealed when detected) -->
+            <div class="series-subpanel" id="seriesPanel" hidden>
+              <div class="subpanel-header">
+                <span class="subpanel-title">Detected series structure</span>
+                <span class="chip chip-cool" id="seriesBadge">probed</span>
+              </div>
+              <div class="series-details" id="seriesDetailsText">
+                Pattern detected. Choose episode download scope:
+              </div>
+              <div class="series-modes-row">
+                <label class="radio-chip">
+                  <input type="radio" name="seriesScope" value="single" checked id="scopeSingle">
+                  <span>Single episode</span>
+                </label>
+                <label class="radio-chip">
+                  <input type="radio" name="seriesScope" value="season" id="scopeSeason">
+                  <span>Current season</span>
+                </label>
+                <label class="radio-chip" id="scopeAllSeasonsChip" hidden>
+                  <input type="radio" name="seriesScope" value="all_seasons" id="scopeAllSeasons">
+                  <span>All seasons</span>
+                </label>
+                <label class="radio-chip">
+                  <input type="radio" name="seriesScope" value="range" id="scopeRange">
+                  <span>Custom range</span>
+                </label>
+              </div>
+              <div class="series-range-inputs" id="seriesRangeRow" hidden>
+                <div class="range-field">
+                  <label for="rangeStart" class="form-sublabel">From ep</label>
+                  <input type="number" id="rangeStart" class="control-input" min="1" max="9999" value="1">
+                </div>
+                <div class="range-field">
+                  <label for="rangeEnd" class="form-sublabel">To ep</label>
+                  <input type="number" id="rangeEnd" class="control-input" min="1" max="9999" value="12">
+                </div>
+              </div>
+            </div>
+
+            <!-- Configuration Grid (2x2 Bento Matrix) -->
+            <div class="config-grid">
+              <!-- Cell 1: Output Location & Organizing -->
+              <div class="config-cell">
+                <div class="cell-label">Output location</div>
+                <div class="form-group">
+                  <label for="outputDirInput" class="form-sublabel">Download directory</label>
+                  <div class="input-action-row">
+                    <input type="text" id="outputDirInput" class="control-input" placeholder="Select destination directory…">
+                    <button type="button" class="btn btn-outline btn-sm" id="browseDirBtn" title="Choose local directory on your PC">
+                      <svg viewBox="0 0 24 24" width="13" height="13" stroke="currentColor" stroke-width="2" fill="none" aria-hidden="true">
+                        <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
+                      </svg>
+                      <span>Browse…</span>
+                    </button>
+                    <button type="button" class="btn btn-ghost btn-sm" id="resetDirBtn" title="Reset to default downloads directory">
+                      <span>Default</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="form-group">
+                  <label for="subfolderInput" class="form-sublabel">Destination subfolder (optional)</label>
+                  <input type="text" id="subfolderInput" class="control-input" placeholder="e.g. Tutorials, Movies, Season 1">
+                </div>
+              </div>
+
+              <!-- Cell 2: Format & Quality -->
+              <div class="config-cell">
+                <div class="cell-label">Format & quality</div>
+                <div class="format-toggle-pair" role="radiogroup" aria-label="Media format selection">
+                  <button type="button" class="btn btn-toggle active" id="btnFormatMp4" data-format="mp4" role="radio" aria-checked="true">
+                    <span>MP4 video</span>
+                  </button>
+                  <button type="button" class="btn btn-toggle" id="btnFormatMp3" data-format="mp3" role="radio" aria-checked="false">
+                    <span>MP3 audio</span>
+                  </button>
+                </div>
+
+                <div class="form-group" id="resolutionGroup">
+                  <label for="resolutionSelect" class="form-sublabel">Maximum resolution</label>
+                  <select id="resolutionSelect" class="control-select">
+                    <option value="">Best available</option>
+                    <option value="2160">4K (2160p Ultra HD)</option>
+                    <option value="1440">2K (1440p Quad HD)</option>
+                    <option value="1080" selected>1080p (Full HD)</option>
+                    <option value="720">720p (HD)</option>
+                    <option value="480">480p (SD)</option>
+                  </select>
+                </div>
+
+                <div class="form-check-group" id="subtitlesGroup">
+                  <label class="check-label">
+                    <input type="checkbox" id="embedSubtitlesCheck" checked>
+                    <span>Embed English subtitles in MP4</span>
+                  </label>
+                </div>
+              </div>
+
+              <!-- Cell 3: Cookie Auth & Stream Referer -->
+              <div class="config-cell">
+                <div class="cell-label">Cookie auth & stream referer</div>
+                <div class="form-group">
+                  <label for="cookiesBrowserSelect" class="form-sublabel">Session cookies source</label>
+                  <select id="cookiesBrowserSelect" class="control-select">
+                    <option value="">None (anonymous / public content)</option>
+                    <option value="file">From Cookie File (cookies.txt)…</option>
+                  </select>
+                </div>
+
+                <div class="form-group" id="cookieFileGroup" hidden>
+                  <label for="cookieFileInput" class="form-sublabel">Cookie file path (Netscape format)</label>
+                  <div class="input-action-row">
+                    <input type="text" id="cookieFileInput" class="control-input" placeholder="Path to cookies.txt…">
+                    <button type="button" class="btn btn-outline btn-sm" id="browseCookieFileBtn">
+                      <span>Browse…</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="form-group">
+                  <label for="refererInput" class="form-sublabel">Optional Referer / Stream embed site</label>
+                  <input type="text" id="refererInput" class="control-input" placeholder="e.g. https://aniwatchtv.ro/ (for .m3u8 streams)">
+                </div>
+              </div>
+
+              <!-- Cell 4: Concurrency & Workers -->
+              <div class="config-cell">
+                <div class="cell-label">Concurrency & workers</div>
+                <div class="form-group">
+                  <div class="slider-header">
+                    <label for="workersRange" class="form-sublabel">Concurrent workers</label>
+                    <span class="measured-value" id="workersDisplay">3</span>
+                  </div>
+                  <input type="range" id="workersRange" min="1" max="5" value="3" class="control-slider">
+                </div>
+                <div class="cell-caption">
+                  Parallel workers accelerate downloads across playlists, multiple URLs, and TV/Anime seasons.
+                </div>
+              </div>
+            </div>
+
+            <!-- Primary Action Button -->
+            <div class="submit-action-row">
+              <button type="submit" class="btn btn-primary btn-submit" id="submitDownloadBtn">
+                <span class="btn-spinner" id="btnSpinner" hidden></span>
+                <svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="2.2" fill="none" aria-hidden="true" id="btnSubmitIcon">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                  <polyline points="7 10 12 15 17 10"></polyline>
+                  <line x1="12" y1="15" x2="12" y2="3"></line>
+                </svg>
+                <span id="btnSubmitText">Start download</span>
+              </button>
+            </div>
+          </form>
+        </section>
+
+        <!-- Right: Media Metadata Preview & Live Stream Console -->
+        <aside class="panel studio-preview-panel" aria-labelledby="previewHeading">
+          <div class="panel-header">
+            <h2 id="previewHeading" class="panel-title">Media preview & stream</h2>
+            <span class="chip chip-idle" id="previewStatusBadge">idle</span>
+          </div>
+
+          <!-- 16:9 Viewport -->
+          <div class="preview-viewport-shell" id="previewContainer">
+            <div class="preview-empty-state" id="previewEmptyState">
+              <svg viewBox="0 0 24 24" width="32" height="32" stroke="currentColor" stroke-width="1.5" fill="none" aria-hidden="true">
+                <rect x="2" y="2" width="20" height="20" rx="2.18" ry="2.18"></rect>
+                <line x1="7" y1="2" x2="7" y2="22"></line>
+                <line x1="17" y1="2" x2="17" y2="22"></line>
+                <line x1="2" y1="12" x2="22" y2="12"></line>
+              </svg>
+              <p>Paste a URL or probe to preview metadata</p>
+            </div>
+            <img id="previewPosterImg" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 9'%3E%3C/svg%3E" alt="Video thumbnail preview" class="preview-poster" hidden>
+          </div>
+
+          <div class="preview-meta-box">
+            <div class="preview-title" id="previewTitleText">Waiting for media input</div>
+            <div class="preview-tags-row">
+              <span class="chip chip-neutral" id="previewUploaderTag">source: --</span>
+              <span class="chip chip-neutral" id="previewDurationTag">duration: --</span>
+              <span class="chip chip-neutral" id="previewTypeTag">type: --</span>
+            </div>
+          </div>
+
+          <!-- Live Log Drawer -->
+          <div class="console-drawer" id="consoleDrawer">
+            <div class="drawer-header">
+              <span class="drawer-title">Execution stream</span>
+              <div class="drawer-actions">
+                <button type="button" class="btn btn-ghost btn-xs" id="clearLogsBtn">Clear</button>
+                <button type="button" class="btn btn-ghost btn-xs" id="copyLogsBtn">Copy</button>
+              </div>
+            </div>
+            <div class="console-viewport measured" id="consoleLogs">
+              <div class="console-line">[00:00:00] Engine online. Ready for downloads.</div>
+            </div>
+          </div>
+        </aside>
+      </div>
+
+      <!-- Active Queue Section -->
+      <section class="panel queue-panel" id="queueSection" aria-labelledby="queueHeading" hidden>
+        <div class="panel-header">
+          <h2 id="queueHeading" class="panel-title">Active download queue</h2>
+          <span class="chip chip-cool" id="queueCountBadge">0 running</span>
+        </div>
+        <div class="queue-list" id="queueList"></div>
+      </section>
+
+      <!-- Downloads Library & In-Browser Player -->
+      <section class="panel library-panel" id="librarySection" aria-labelledby="libraryHeading">
+        <div class="panel-header library-header">
+          <div>
+            <h2 id="libraryHeading" class="panel-title">Downloads library</h2>
+            <span class="panel-caption">Manage, inspect, and play completed media locally</span>
+          </div>
+
+          <div class="library-controls-row">
+            <div class="filter-pills" role="radiogroup" aria-label="Media filter">
+              <button type="button" class="btn btn-filter active" data-filter="all" role="radio" aria-checked="true">All</button>
+              <button type="button" class="btn btn-filter" data-filter="video" role="radio" aria-checked="false">Videos</button>
+              <button type="button" class="btn btn-filter" data-filter="audio" role="radio" aria-checked="false">Audio</button>
+            </div>
+            <div class="search-input-shell">
+              <input type="text" id="librarySearchInput" class="control-input search-box" placeholder="Filter files…">
+            </div>
+            <button type="button" class="btn btn-outline btn-sm" id="refreshLibraryBtn" title="Refresh library">
+              <svg viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" stroke-width="2" fill="none" aria-hidden="true">
+                <polyline points="23 4 23 10 17 10"></polyline>
+                <polyline points="1 20 1 14 7 14"></polyline>
+                <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path>
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <!-- 4-State Table Container -->
+        <div class="table-shell" id="libraryTableShell">
+          <table class="library-table">
+            <thead>
+              <tr>
+                <th scope="col">File name</th>
+                <th scope="col">Format</th>
+                <th scope="col">Size</th>
+                <th scope="col">Saved date</th>
+                <th scope="col" class="cell-align-right">Action</th>
+              </tr>
+            </thead>
+            <tbody id="libraryTableBody">
+              <tr class="state-row">
+                <td colspan="5" class="state-cell">Scanning downloads directory…</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <!-- In-Browser Media Player Modal -->
+  <div class="modal-scrim" id="mediaPlayerModal" hidden>
+    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="playerModalTitle">
+      <div class="modal-header">
+        <h3 id="playerModalTitle" class="modal-title">Playback</h3>
+        <button type="button" class="btn btn-ghost btn-sm" id="closePlayerModalBtn" aria-label="Close modal">
+          ✕
+        </button>
+      </div>
+      <div class="modal-viewport" id="playerModalBody">
+        <!-- Dynamically injected HTML5 video or audio -->
+      </div>
+      <div class="modal-footer">
+        <span class="measured-meta" id="playerFileMeta"></span>
+        <a id="playerDirectLink" href="#" class="btn btn-outline btn-sm" download>Direct file stream</a>
+      </div>
+    </div>
+  </div>
+
+  <!-- Formats Inspector Modal -->
+  <div class="modal-scrim" id="formatInspectorModal" hidden>
+    <div class="modal-dialog modal-dialog-lg" role="dialog" aria-modal="true" aria-labelledby="formatModalTitle">
+      <div class="modal-header">
+        <h3 id="formatModalTitle" class="modal-title">Available stream formats</h3>
+        <button type="button" class="btn btn-ghost btn-sm" id="closeFormatModalBtn" aria-label="Close modal">
+          ✕
+        </button>
+      </div>
+      <div class="modal-viewport">
+        <div class="table-shell">
+          <table class="library-table">
+            <thead>
+              <tr>
+                <th scope="col">Format ID</th>
+                <th scope="col">Extension</th>
+                <th scope="col">Resolution</th>
+                <th scope="col">Details</th>
+              </tr>
+            </thead>
+            <tbody id="formatTableBody">
+              <tr class="state-row">
+                <td colspan="4" class="state-cell">No format data loaded</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notification Shell -->
+  <div class="toast-shelf" id="toastShelf" aria-live="polite"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,309 @@
+{
+  "exportVersion": 2,
+  "application": {
+    "name": "Universal Video Downloader",
+    "slug": "universal-video-downloader",
+    "appIsExample": false,
+    "color": "#FF0033",
+    "icon": "download-cloud",
+    "pages": [
+      {
+        "id": "page_900482",
+        "name": "Downloader Studio",
+        "isDefault": true
+      }
+    ]
+  },
+  "pages": [
+    {
+      "id": "page_900482",
+      "name": "Downloader Studio",
+      "slug": "downloader-studio",
+      "isDefault": true,
+      "layouts": [
+        {
+          "viewMode": false,
+          "dsl": {
+            "widgetName": "MainContainer",
+            "type": "CANVAS_WIDGET",
+            "widgetId": "0",
+            "topRow": 0,
+            "bottomRow": 600,
+            "leftColumn": 0,
+            "rightColumn": 64,
+            "parentRowSpace": 1,
+            "parentColumnSpace": 1,
+            "children": [
+              {
+                "widgetName": "AppHeader",
+                "type": "TEXT_WIDGET",
+                "widgetId": "txt_5209c554",
+                "text": "\ud83d\udce5 Universal Video Downloader",
+                "fontSize": "HEADING_1",
+                "textColor": "#F8FAFC",
+                "leftColumn": 0,
+                "rightColumn": 45,
+                "topRow": 0,
+                "bottomRow": 5,
+                "isVisible": true,
+                "version": 1
+              },
+              {
+                "widgetName": "BtnCleanup",
+                "type": "BUTTON_WIDGET",
+                "widgetId": "btn_7d1185f3",
+                "text": "\ud83e\uddf9 Clean Incomplete Files",
+                "buttonColor": "#F59E0B",
+                "buttonVariant": "SECONDARY",
+                "borderRadius": "0.375rem",
+                "leftColumn": 45,
+                "rightColumn": 64,
+                "topRow": 0,
+                "bottomRow": 5,
+                "isVisible": true,
+                "onClick": "{{ CleanupApi.run().then(() => { showAlert('Cleanup completed!', 'success'); FetchStats.run(); FetchDownloads.run(); }) }}",
+                "version": 1
+              },
+              {
+                "widgetName": "StatDownloads",
+                "type": "STATBOX_WIDGET",
+                "widgetId": "stat_3c512395",
+                "title": "Completed Media",
+                "value": "{{ (FetchStats.data && FetchStats.data.total_files) || 0 }}",
+                "caption": "Saved in downloads/",
+                "iconName": "video",
+                "backgroundColor": "#1E293B",
+                "borderRadius": "0.375rem",
+                "leftColumn": 0,
+                "rightColumn": 16,
+                "topRow": 6,
+                "bottomRow": 14,
+                "isVisible": true,
+                "version": 1
+              },
+              {
+                "widgetName": "StatStorage",
+                "type": "STATBOX_WIDGET",
+                "widgetId": "stat_eb806694",
+                "title": "Storage Used",
+                "value": "{{ (FetchStats.data && FetchStats.data.total_size_formatted) || '0 MB' }}",
+                "caption": "Media library size",
+                "iconName": "hard-drive",
+                "backgroundColor": "#1E293B",
+                "borderRadius": "0.375rem",
+                "leftColumn": 16,
+                "rightColumn": 32,
+                "topRow": 6,
+                "bottomRow": 14,
+                "isVisible": true,
+                "version": 1
+              },
+              {
+                "widgetName": "StatDiskFree",
+                "type": "STATBOX_WIDGET",
+                "widgetId": "stat_0cd67ddf",
+                "title": "Free Disk Space",
+                "value": "{{ (FetchStats.data && FetchStats.data.disk && FetchStats.data.disk.free_formatted) || '--' }}",
+                "caption": "Available on drive",
+                "iconName": "database",
+                "backgroundColor": "#1E293B",
+                "borderRadius": "0.375rem",
+                "leftColumn": 32,
+                "rightColumn": 48,
+                "topRow": 6,
+                "bottomRow": 14,
+                "isVisible": true,
+                "version": 1
+              },
+              {
+                "widgetName": "StatActiveTasks",
+                "type": "STATBOX_WIDGET",
+                "widgetId": "stat_5920b4af",
+                "title": "Active Tasks",
+                "value": "{{ (FetchStats.data && FetchStats.data.active_tasks) || 0 }}",
+                "caption": "Background downloads",
+                "iconName": "activity",
+                "backgroundColor": "#1E293B",
+                "borderRadius": "0.375rem",
+                "leftColumn": 48,
+                "rightColumn": 64,
+                "topRow": 6,
+                "bottomRow": 14,
+                "isVisible": true,
+                "version": 1
+              },
+              {
+                "widgetName": "FormContainer",
+                "type": "CONTAINER_WIDGET",
+                "widgetId": "cont_e4318ffb",
+                "backgroundColor": "#0F172A",
+                "borderRadius": "0.5rem",
+                "boxShadow": "0 4px 6px -1px rgba(0, 0, 0, 0.5)",
+                "leftColumn": 0,
+                "rightColumn": 28,
+                "topRow": 15,
+                "bottomRow": 55,
+                "isVisible": true,
+                "children": [
+                  {
+                    "widgetName": "CanvasInsideForm",
+                    "type": "CANVAS_WIDGET",
+                    "widgetId": "cnv_d40e149d",
+                    "leftColumn": 0,
+                    "rightColumn": 64,
+                    "topRow": 0,
+                    "bottomRow": 40,
+                    "children": [
+                      {
+                        "widgetName": "FormTitle",
+                        "type": "TEXT_WIDGET",
+                        "widgetId": "txt_be822c26",
+                        "text": "Start New Download",
+                        "fontSize": "HEADING_2",
+                        "textColor": "#FFFFFF",
+                        "leftColumn": 2,
+                        "rightColumn": 62,
+                        "topRow": 1,
+                        "bottomRow": 4,
+                        "isVisible": true,
+                        "version": 1
+                      },
+                      {
+                        "widgetName": "InputUrls",
+                        "type": "INPUT_WIDGET_V2",
+                        "widgetId": "inp_9ad7828c",
+                        "label": "YouTube URL(s)",
+                        "placeholderText": "Paste URL(s) separated by commas...",
+                        "inputType": "TEXT",
+                        "borderRadius": "0.375rem",
+                        "leftColumn": 2,
+                        "rightColumn": 62,
+                        "topRow": 5,
+                        "bottomRow": 12,
+                        "isRequired": true,
+                        "isVisible": true,
+                        "version": 2
+                      },
+                      {
+                        "widgetName": "SelectFormat",
+                        "type": "SELECT_WIDGET",
+                        "widgetId": "sel_90c67a52",
+                        "label": "Output Format",
+                        "options": "[{\"label\": \"MP4 Video\", \"value\": \"mp4\"}, {\"label\": \"MP3 Audio (High Quality)\", \"value\": \"mp3\"}]",
+                        "defaultOptionValue": "mp4",
+                        "borderRadius": "0.375rem",
+                        "leftColumn": 2,
+                        "rightColumn": 62,
+                        "topRow": 13,
+                        "bottomRow": 19,
+                        "isVisible": true,
+                        "version": 1
+                      },
+                      {
+                        "widgetName": "SelectResolution",
+                        "type": "SELECT_WIDGET",
+                        "widgetId": "sel_c5723ff5",
+                        "label": "Max Video Resolution",
+                        "options": "[{\"label\": \"Best Available (Default)\", \"value\": \"best\"}, {\"label\": \"4K (2160p)\", \"value\": \"2160\"}, {\"label\": \"2K (1440p)\", \"value\": \"1440\"}, {\"label\": \"1080p (Full HD)\", \"value\": \"1080\"}, {\"label\": \"720p (HD)\", \"value\": \"720\"}]",
+                        "defaultOptionValue": "best",
+                        "borderRadius": "0.375rem",
+                        "leftColumn": 2,
+                        "rightColumn": 62,
+                        "topRow": 20,
+                        "bottomRow": 26,
+                        "isVisible": true,
+                        "version": 1
+                      },
+                      {
+                        "widgetName": "SelectWorkers",
+                        "type": "SELECT_WIDGET",
+                        "widgetId": "sel_b27bd336",
+                        "label": "Concurrent Workers",
+                        "options": "[{\"label\": \"1 Worker (Lowest bandwidth)\", \"value\": \"1\"}, {\"label\": \"3 Workers (Balanced Default)\", \"value\": \"3\"}, {\"label\": \"5 Workers (High speed)\", \"value\": \"5\"}]",
+                        "defaultOptionValue": "3",
+                        "borderRadius": "0.375rem",
+                        "leftColumn": 2,
+                        "rightColumn": 62,
+                        "topRow": 27,
+                        "bottomRow": 33,
+                        "isVisible": true,
+                        "version": 1
+                      },
+                      {
+                        "widgetName": "BtnSubmitDownload",
+                        "type": "BUTTON_WIDGET",
+                        "widgetId": "btn_d40c5a3e",
+                        "text": "\ud83d\ude80 Download Content",
+                        "buttonColor": "#FF0033",
+                        "buttonVariant": "PRIMARY",
+                        "borderRadius": "0.375rem",
+                        "leftColumn": 2,
+                        "rightColumn": 62,
+                        "topRow": 34,
+                        "bottomRow": 39,
+                        "isVisible": true,
+                        "onClick": "{{ StartDownloadApi.run().then(() => { showAlert('Download Queued!', 'success'); FetchStats.run(); FetchDownloads.run(); }).catch(e => showAlert('Error: ' + e.message, 'error')) }}",
+                        "version": 1
+                      }
+                    ],
+                    "version": 1
+                  }
+                ],
+                "version": 1
+              },
+              {
+                "widgetName": "TableDownloads",
+                "type": "TABLE_WIDGET_V2",
+                "widgetId": "tbl_ceeed775",
+                "tableData": "{{ (FetchDownloads.data && FetchDownloads.data.downloads) || [] }}",
+                "primaryColumnId": "name",
+                "serverSidePagination": false,
+                "enableClientSideSearch": true,
+                "borderRadius": "0.5rem",
+                "boxShadow": "0 4px 6px -1px rgba(0, 0, 0, 0.5)",
+                "leftColumn": 29,
+                "rightColumn": 64,
+                "topRow": 15,
+                "bottomRow": 55,
+                "isVisible": true,
+                "version": 2
+              }
+            ],
+            "version": 1
+          }
+        }
+      ]
+    }
+  ],
+  "queries": [
+    {
+      "name": "FetchStats",
+      "httpMethod": "GET",
+      "url": "http://localhost:8000/api/stats",
+      "executeOnLoad": true
+    },
+    {
+      "name": "FetchDownloads",
+      "httpMethod": "GET",
+      "url": "http://localhost:8000/api/downloads",
+      "executeOnLoad": true
+    },
+    {
+      "name": "StartDownloadApi",
+      "httpMethod": "POST",
+      "url": "http://localhost:8000/api/download",
+      "body": "{\n  \"urls\": \"{{ InputUrls.text }}\",\n  \"format\": \"{{ SelectFormat.selectedOptionValue }}\",\n  \"max_resolution\": {{ SelectResolution.selectedOptionValue === 'best' ? null : Number(SelectResolution.selectedOptionValue) }},\n  \"workers\": {{ Number(SelectWorkers.selectedOptionValue) }}\n}",
+      "headers": [
+        {
+          "key": "Content-Type",
+          "value": "application/json"
+        }
+      ]
+    },
+    {
+      "name": "CleanupApi",
+      "httpMethod": "POST",
+      "url": "http://localhost:8000/api/cleanup"
+    }
+  ]
+}

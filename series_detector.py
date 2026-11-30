@@ -1,0 +1,1278 @@
+"""
+Universal Series & Episode Sequence Detector
+Detects episode patterns (e.g. episode-9, ep-09, /9/) in arbitrary streaming URLs,
+probes for available episodes (min and max) on the website, and generates sequential
+episode lists for playlist-style series downloads.
+"""
+
+import os
+import re
+from dataclasses import dataclass
+from typing import Optional, Tuple, List
+from urllib.parse import urlparse, urlunparse, parse_qs
+
+EXCLUDED_DOMAINS = {
+    'youtube.com', 'youtu.be', 'vimeo.com', 'twitch.tv',
+    'twitter.com', 'x.com', 'tiktok.com', 'instagram.com',
+    'reddit.com', 'facebook.com', 'soundcloud.com', 'dailymotion.com'
+}
+
+
+@dataclass
+class EpisodePattern:
+    original_url: str
+    current_episode: int
+    padding: int
+    series_title: str
+    lead_path: str
+    prefix: str
+    suffix: str
+    parsed_url: object
+    query_param_key: Optional[str] = None
+    query_params: Optional[dict] = None
+    season_number: Optional[int] = None
+    main_series_title: Optional[str] = None
+    lead_without_season: Optional[str] = None
+    season_match: Optional[dict] = None
+
+    def format_url(self, episode_num: int) -> str:
+        """Generate URL for a specific episode number while preserving padding and query params."""
+        from urllib.parse import urlencode
+        formatted_num = f"{episode_num:0{self.padding}d}" if self.padding > 1 else str(episode_num)
+        if self.query_param_key and self.query_params is not None:
+            new_qs = dict(self.query_params)
+            new_qs[self.query_param_key] = [formatted_num]
+            new_query = urlencode(new_qs, doseq=True)
+            return urlunparse(self.parsed_url._replace(query=new_query))
+        else:
+            new_path = f"{self.lead_path}{self.prefix}{formatted_num}{self.suffix}"
+            return urlunparse(self.parsed_url._replace(path=new_path))
+
+    def format_season_url(self, season_num: int, episode_num: int = 1, omit_season_slug: bool = False) -> str:
+        """Generate a URL for another season and episode number."""
+        from urllib.parse import urlencode
+        formatted_num = f"{episode_num:0{self.padding}d}" if self.padding > 1 else str(episode_num)
+        if self.query_param_key and self.query_params is not None:
+            new_qs = dict(self.query_params)
+            new_qs[self.query_param_key] = [formatted_num]
+            found_s = False
+            for sk in ['s', 'season', 'sid', 's_num']:
+                if sk in new_qs:
+                    new_qs[sk] = [str(season_num)]
+                    found_s = True
+                    break
+            if not found_s:
+                new_qs['s'] = [str(season_num)]
+            new_query = urlencode(new_qs, doseq=True)
+            return urlunparse(self.parsed_url._replace(query=new_query))
+        else:
+            if omit_season_slug and self.lead_without_season:
+                target_lead = self.lead_without_season
+            elif self.season_match and self.lead_without_season is not None:
+                sm = self.season_match
+                new_season_str = f"{sm.get('sep', '-')}{sm.get('word', 'season')}{sm.get('num_sep', '-')}{season_num}"
+                target_lead = f"{self.lead_without_season}{new_season_str}"
+            elif self.season_number is None and not omit_season_slug:
+                target_lead = f"{self.lead_path}-season-{season_num}"
+            else:
+                target_lead = self.lead_path
+            new_path = f"{target_lead}{self.prefix}{formatted_num}{self.suffix}"
+            return urlunparse(self.parsed_url._replace(path=new_path))
+
+
+@dataclass
+class SeasonInfo:
+    season_number: int
+    season_title: str
+    pattern: EpisodePattern
+    min_episode: int
+    max_episode: int
+    episode_titles: Optional[dict] = None
+
+    @property
+    def episode_count(self) -> int:
+        return max(0, self.max_episode - self.min_episode + 1)
+
+    def get_episode_title(self, ep: int) -> str:
+        if self.episode_titles and ep in self.episode_titles and self.episode_titles[ep]:
+            return self.episode_titles[ep]
+        return f"Episode {ep}"
+
+    def get_episode_urls(self) -> List[Tuple[str, str]]:
+        """Returns list of (url, subfolder_name) for all episodes in this season."""
+        return [
+            (self.pattern.format_url(ep), self.season_title)
+            for ep in range(self.min_episode, self.max_episode + 1)
+        ]
+
+
+@dataclass
+class MultiSeasonSeries:
+    main_title: str
+    current_season_number: int
+    seasons: List[SeasonInfo]
+    poster_url: Optional[str] = None
+
+    @property
+    def has_multiple_seasons(self) -> bool:
+        return len(self.seasons) > 1
+
+    @property
+    def total_episodes(self) -> int:
+        return sum(s.episode_count for s in self.seasons)
+
+    def get_all_episodes(self) -> List[Tuple[str, str]]:
+        """Returns all episodes across all seasons with their respective season subfolder."""
+        all_eps = []
+        for s in self.seasons:
+            all_eps.extend(s.get_episode_urls())
+        return all_eps
+
+    def get_current_season(self) -> Optional[SeasonInfo]:
+        for s in self.seasons:
+            if s.season_number == self.current_season_number:
+                return s
+        return self.seasons[0] if self.seasons else None
+
+    def get_current_season_episodes(self) -> List[Tuple[str, str]]:
+        """Returns list of (url, subfolder) for all episodes in the current season."""
+        curr = self.get_current_season()
+        return curr.get_episode_urls() if curr else []
+
+
+
+# Pre-compiled regex patterns for series slug cleaning and detection
+_LEAD_PREFIX_RE = re.compile(r'^(?:watch|anime|series|show|videos?|tv)[-_]', re.I)
+_RANDOM_HASH_RE = re.compile(r'-(?=[a-z0-9]*[0-9])(?=[a-z0-9]*[a-z])[a-z0-9]{6,}$', re.I)
+_EPISODE_MARKER_RE = re.compile(r'[-_/]+(?:episode|ep|e|season|s\d+)?[-_/]*$', re.I)
+_HYPHEN_UNDERSCORE_RE = re.compile(r'[-_]+')
+
+_SEASON_IN_PATH_RE = re.compile(
+    r'(?P<sep>[-_/]+)(?P<word>season|s)(?P<num_sep>[-_/]?)(?P<num>\d+)(?=$|[-_/])',
+    re.I
+)
+
+_EPISODE_KEYWORD_RE = re.compile(
+    r'^(?P<lead>.*?)(?P<prefix>[-_/]?(?:episode|ep|e)[-_/]?)(?P<num>\d+)(?P<suffix>/|\.[a-zA-Z0-9]+|$)',
+    re.I
+)
+_EPISODE_TRAILING_RE = re.compile(
+    r'^(?P<lead>.*?)(?P<prefix>[-_/])(?P<num>\d+)(?P<suffix>/|\.[a-zA-Z0-9]+|$)',
+    re.I
+)
+
+
+def clean_series_title(raw_slug: str) -> str:
+    """Turn a URL slug like 'bleach-thousand-year-blood-war-the-calamity' or 'tv-avatar-the-last-airbender-31bsohpb' into a clean directory name."""
+    if not raw_slug:
+        return "Series Playlist"
+
+    # Take the last meaningful path segment
+    segments = [s for s in raw_slug.strip('/').split('/') if s]
+    last_seg = segments[-1] if segments else raw_slug
+
+    # Strip common leading path components like 'watch-', 'anime-', 'series-', 'tv-'
+    slug = _LEAD_PREFIX_RE.sub('', last_seg)
+    # Strip trailing random ID hash (contains letters AND digits, length >= 6, e.g. -1in1qc40, -31bsohpb)
+    slug = _RANDOM_HASH_RE.sub('', slug)
+    # Strip trailing episode markers or separators
+    slug = _EPISODE_MARKER_RE.sub('', slug)
+    # Strip common trailing tags like -online, -free, -hd, -sub, -dub
+    slug = re.sub(r'[-_]+(?:online|free|hd|sub|dub|full|watch|stream|tv)(?=[-_]|$)', '', slug, flags=re.I)
+    # Replace hyphens and underscores with spaces
+    slug = _HYPHEN_UNDERSCORE_RE.sub(' ', slug).strip()
+
+    # Title Case while keeping acronyms sensible
+    words = [w.capitalize() if not w.isupper() else w for w in slug.split()]
+    title = ' '.join(words)
+    return title or "Series Playlist"
+
+
+def extract_canonical_show_title(html: str) -> Optional[str]:
+    """Extract official canonical series title from JSON-LD schema or OpenGraph meta tags."""
+    if not html:
+        return None
+    import json
+    # 1. JSON-LD schema
+    for s in re.findall(r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>', html, re.S):
+        try:
+            data = json.loads(s.strip())
+            if isinstance(data, dict):
+                if data.get("@type") in ("TVSeries", "Movie", "VideoObject", "Series") and data.get("name"):
+                    return str(data["name"]).strip()
+        except Exception:
+            pass
+    # 2. OpenGraph / Twitter meta title
+    m_og = re.search(r'<meta[^>]+(?:property|name)=["\'](?:og:title|twitter:title)["\'][^>]+content=["\']([^"\']+)["\']', html, re.I)
+    if m_og:
+        raw = m_og.group(1).strip()
+        cleaned = re.sub(r'^(?:Watch\s+)', '', raw, flags=re.I)
+        cleaned = re.sub(r'\s+(?:TV\s+Online|Online\s+Free|Online|Free).*$', '', cleaned, flags=re.I)
+        cleaned = re.sub(r'\s*[-|•·]\s*(?:FlixHub|FlixHQ|AniWatch|HiAnime|Fmovies|SolarMovie|SFlix|Cineb|Zoro).*$', '', cleaned, flags=re.I)
+        cleaned = re.sub(r'\s*(?:[-|•·]\s*)?(?:Season\s+\d+\s*)?(?:Episode|Ep)\s*\d+.*$', '', cleaned, flags=re.I)
+        cleaned = re.sub(r'\s+(?:English\s+SUB|English\s+DUB|Sub\s*&\s*Dub|SUB|DUB)\b.*$', '', cleaned, flags=re.I)
+        if cleaned:
+            return cleaned.strip()
+    return None
+
+
+def detect_episode_pattern(url: str) -> Optional[EpisodePattern]:
+    """
+    Inspect a URL to check if it points to a numbered episode in a series.
+    Supports both path slugs (...-episode-9/) and query parameters (?s=1&e=1, ?ep=5).
+    Accurately detects season indicators and unpadded vs padded episode numbers.
+    Returns EpisodePattern if matched, None otherwise.
+    """
+    if not url or not isinstance(url, str):
+        return None
+
+    try:
+        parsed = urlparse(url)
+    except Exception:
+        return None
+
+    # Skip known single-video or non-series platforms
+    domain = (parsed.netloc or '').lower()
+    if any(ex in domain for ex in EXCLUDED_DOMAINS):
+        return None
+
+    path = parsed.path or ''
+    query = parsed.query or ''
+
+    # Pattern 1: Query parameters (e.g. ?s=1&e=1, ?season=1&episode=9, ?ep=12, ?s=2)
+    if query:
+        from urllib.parse import parse_qs
+        qs = parse_qs(query, keep_blank_values=True)
+        episode_key = None
+        for k in ['e', 'ep', 'episode', 'ep_num', 'ep_id', 'eid']:
+            if k in qs and qs[k] and qs[k][0].isdigit():
+                episode_key = k
+                break
+
+        season_key = None
+        for sk in ['s', 'season', 'sid', 's_num']:
+            if sk in qs and qs[sk] and qs[sk][0].isdigit():
+                season_key = sk
+                break
+
+        if episode_key or season_key:
+            if episode_key:
+                num_str = qs[episode_key][0]
+                current_ep = int(num_str) if len(num_str) <= 4 else 1
+                padding = len(num_str) if num_str.startswith('0') else 1
+            else:
+                # Season specified without episode -> default to episode 1
+                episode_key = 'e'
+                qs['e'] = ['1']
+                current_ep = 1
+                padding = 1
+
+            season_str = ""
+            season_num = None
+            if season_key:
+                season_num = int(qs[season_key][0])
+                season_str = f" Season {season_num}"
+
+            base_title = clean_series_title(path)
+            series_title = f"{base_title}{season_str}".strip()
+            return EpisodePattern(
+                original_url=url,
+                current_episode=current_ep,
+                padding=padding,
+                series_title=series_title,
+                lead_path=path,
+                prefix="",
+                suffix="",
+                parsed_url=parsed,
+                query_param_key=episode_key,
+                query_params=qs,
+                season_number=season_num,
+                main_series_title=base_title,
+                lead_without_season=path
+            )
+
+    # Pattern 2: Explicit episode keyword in path (episode-9, ep-09, ep9, e09, episode/9, e-1, ep-1)
+    # Matches: .../slug-episode-9/ or .../slug/ep-09.html or ...-e-1/
+    m = _EPISODE_KEYWORD_RE.search(path)
+
+    # Pattern 3: Trailing standalone sequence number in path (/watch/slug/9 or /watch/slug-9/)
+    if not m:
+        m = _EPISODE_TRAILING_RE.search(path)
+
+    if not m:
+        return None
+
+    lead = m.group('lead')
+    prefix = m.group('prefix')
+    num_str = m.group('num')
+    suffix = m.group('suffix')
+
+    # Basic sanity checks: episode number shouldn't be a 6+ digit database ID or timestamp
+    if len(num_str) > 4:
+        return None
+
+    try:
+        current_ep = int(num_str)
+    except ValueError:
+        return None
+
+    # Detect season in lead path
+    season_num = None
+    lead_no_season = lead
+    season_match_dict = None
+    m_season = _SEASON_IN_PATH_RE.search(lead)
+    if m_season:
+        season_num = int(m_season.group('num'))
+        season_match_dict = m_season.groupdict()
+        lead_no_season = lead[:m_season.start()] + lead[m_season.end():]
+        main_title = clean_series_title(lead_no_season)
+        series_title = f"{main_title} Season {season_num}"
+    else:
+        main_title = clean_series_title(lead)
+        series_title = main_title
+
+    # Only pad if original string starts with '0' (e.g. '01', '09'). Normal numbers like '13' or '1' are unpadded!
+    padding = len(num_str) if num_str.startswith('0') else 1
+
+    return EpisodePattern(
+        original_url=url,
+        current_episode=current_ep,
+        padding=padding,
+        series_title=series_title,
+        lead_path=lead,
+        prefix=prefix,
+        suffix=suffix,
+        parsed_url=parsed,
+        season_number=season_num,
+        main_series_title=main_title,
+        lead_without_season=lead_no_season,
+        season_match=season_match_dict
+    )
+
+
+import json
+import tempfile
+
+_doh_cache: dict = {}
+_domain_cookies: dict = {}
+_COOKIE_CACHE_FILE = os.path.join(tempfile.gettempdir(), "uvd_session_cookies.json")
+
+
+def _load_domain_cookies() -> None:
+    """Load cached domain clearance cookies from temporary disk storage."""
+    global _domain_cookies
+    if not _domain_cookies and os.path.exists(_COOKIE_CACHE_FILE):
+        try:
+            with open(_COOKIE_CACHE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    _domain_cookies.update(data)
+        except Exception:
+            pass
+
+
+def _save_domain_cookies() -> None:
+    """Persist cached domain clearance cookies to temporary disk storage."""
+    try:
+        with open(_COOKIE_CACHE_FILE, "w", encoding="utf-8") as f:
+            json.dump(_domain_cookies, f)
+    except Exception:
+        pass
+
+
+def resolve_doh_ip(domain: str) -> Optional[str]:
+    """Resolve domain using Cloudflare DNS-over-HTTPS (1.1.1.1) to bypass ISP DNS blocks/blackholes."""
+    if not domain:
+        return None
+    clean_domain = domain.split(':')[0]
+    if clean_domain in _doh_cache:
+        return _doh_cache[clean_domain]
+    try:
+        from curl_cffi import requests as c_requests
+        r = c_requests.get(
+            f"https://1.1.1.1/dns-query?name={clean_domain}&type=A",
+            headers={"Accept": "application/dns-json"},
+            timeout=3
+        )
+        data = r.json()
+        ips = [
+            ans.get("data")
+            for ans in data.get("Answer", [])
+            if ans.get("type") == 1 and ans.get("data")
+        ]
+        if ips:
+            # Prioritize 104.x over 172.67.x (Cloudflare subnets commonly reset by Indian ISPs)
+            ips.sort(key=lambda ip: (0 if ip.startswith("104.") else 1, ip))
+            ip = ips[0]
+            _doh_cache[clean_domain] = ip
+            return ip
+    except Exception:
+        pass
+    return None
+
+
+def fetch_page_html(url: str, timeout: float = 15.0) -> Optional[str]:
+    """Fetch webpage HTML using curl_cffi with DoH resolution and cookie caching, falling back to headless Playwright with challenge handling."""
+    _load_domain_cookies()
+    domain = (urlparse(url).netloc or '').split(':')[0]
+    doh_ip = resolve_doh_ip(domain)
+    curl_opts = {}
+    if doh_ip:
+        from curl_cffi.curl import CurlOpt
+        curl_opts[CurlOpt.RESOLVE] = [f"{domain}:443:{doh_ip}"]
+
+    # 1. Fast attempt with curl_cffi using cached cookies
+    cookies = _domain_cookies.get(domain, {})
+    for _ in range(2):
+        try:
+            from curl_cffi import requests as c_requests
+            r = c_requests.get(url, impersonate="chrome", timeout=timeout, cookies=cookies, curl_options=curl_opts)
+            if r.status_code == 200 and len(r.text) > 1000:
+                t_lower = r.text.lower()
+                if "quick check" not in t_lower and "just a moment" not in t_lower and "attention required" not in t_lower:
+                    if hasattr(r, 'cookies') and r.cookies:
+                        try:
+                            _domain_cookies.setdefault(domain, {}).update(r.cookies.get_dict())
+                            _save_domain_cookies()
+                        except Exception:
+                            pass
+                    return r.text
+        except Exception:
+            pass
+
+    # 2. Headless Playwright with challenge and interstitial bypass
+    try:
+        from stream_sniffer import is_sniffer_available, _find_browser_channel
+        if is_sniffer_available():
+            from playwright.sync_api import sync_playwright
+            with sync_playwright() as p:
+                channel = _find_browser_channel()
+                launch_kwargs = {
+                    "headless": True,
+                    "args": [
+                        "--disable-blink-features=AutomationControlled",
+                        "--autoplay-policy=no-user-gesture-required",
+                        "--enable-features=DnsOverHttps",
+                        "--dns-over-https-mode=secure",
+                        "--dns-over-https-templates=https://dns.google/dns-query{?dns}"
+                    ]
+                }
+                if channel:
+                    launch_kwargs["channel"] = channel
+                rules = []
+                if doh_ip:
+                    rules.append(f"MAP {domain} {doh_ip}")
+                for host in ["vsembed.ru", "vidsrc.fyi", "stellarconductornexus.com", "vidsrc.mov"]:
+                    hip = resolve_doh_ip(host)
+                    if hip:
+                        rules.append(f"MAP {host} {hip}")
+                if rules:
+                    launch_kwargs["args"].append(f"--host-resolver-rules={', '.join(rules)}")
+
+                browser = p.chromium.launch(**launch_kwargs)
+                context = browser.new_context(
+                    viewport={"width": 1280, "height": 720},
+                    user_agent=(
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                        "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+                    )
+                )
+                context.add_init_script("Object.defineProperty(navigator, 'webdriver', { get: () => undefined });")
+
+                # Pre-seed clearance cookies if cached
+                if cookies:
+                    try:
+                        pw_cookies = [
+                            {"name": k, "value": v, "domain": domain, "path": "/"}
+                            for k, v in cookies.items()
+                        ]
+                        context.add_cookies(pw_cookies)
+                    except Exception:
+                        pass
+
+                page = context.new_page()
+                page.route("**/*disable-devtool*", lambda r: r.abort())
+                try:
+                    page.goto(url, timeout=20000, wait_until="domcontentloaded")
+                except Exception:
+                    pass
+
+                interstitial_selectors = [
+                    '#b', 'button:has-text("Continue")', 'a:has-text("Continue")',
+                    'button:has-text("Proceed")', 'a:has-text("Proceed")',
+                    'button:has-text("Verify")'
+                ]
+
+                content = None
+                for _ in range(25):
+                    page.wait_for_timeout(500)
+                    # Check for interstitial buttons that are enabled
+                    try:
+                        for sel in interstitial_selectors:
+                            btn = page.locator(sel).first
+                            if btn.is_visible(timeout=80) and btn.is_enabled(timeout=80):
+                                btn.click(force=True, timeout=500)
+                                page.wait_for_timeout(300)
+                                break
+                    except Exception:
+                        pass
+
+                    try:
+                        curr_title = page.title().lower()
+                        if curr_title and not any(x in curr_title for x in ["quick check", "just a moment", "loading", "attention required"]):
+                            # Wait for episode card elements to mount in DOM
+                            try:
+                                page.wait_for_selector(".ep-card, #movie-episodes a, .season-pill, .ep-item, .ssl-item, .episode-item", timeout=1500)
+                            except Exception:
+                                pass
+                            c = page.content()
+                            if len(c) > 1000 and not any(x in c.lower() for x in ["quick check", "just a moment", "attention required"]):
+                                # If page is an intermediate 37KB skeleton without episode cards rendered yet, give JS another second to hydrate
+                                if len(c) < 55000 and ".ep-card" not in c and any(kw in c.lower() for kw in ["movie-episodes", "season-pill", "episodes"]):
+                                    page.wait_for_timeout(1000)
+                                    c = page.content()
+                                content = c
+                                break
+                    except Exception:
+                        pass
+
+                # Cache domain cookies from browser session
+                try:
+                    cks = context.cookies()
+                    if cks:
+                        _domain_cookies[domain] = {ck['name']: ck['value'] for ck in cks if ck.get('name') and ck.get('value')}
+                        _save_domain_cookies()
+                except Exception:
+                    pass
+
+                browser.close()
+                return content
+    except Exception:
+        pass
+
+    return None
+
+
+def is_soft_404_or_home(html: str, target_url: str, pattern: Optional[EpisodePattern] = None) -> bool:
+    """
+    Check if an HTTP 200 response is actually a soft-404, homepage fallback, or generic error page.
+    """
+    if not html:
+        return True
+
+    slug = ""
+    series_title = ""
+    if pattern:
+        series_title = pattern.series_title
+        segments = [s for s in pattern.lead_path.strip('/').split('/') if s]
+        slug = segments[-1] if segments else ""
+
+    # 1. Canonical URL check
+    canon_match = re.search(r'<link[^>]+rel=[\'"]canonical[\'"][^>]+href=[\'"]([^\'"]+)[\'"]', html, re.I)
+    if not canon_match:
+        canon_match = re.search(r'<link[^>]+href=[\'"]([^\'"]+)[\'"][^>]+rel=[\'"]canonical[\'"]', html, re.I)
+    if canon_match:
+        canon_url = canon_match.group(1).strip()
+        parsed_c = urlparse(canon_url)
+        if parsed_c.path in ("", "/", "/index.html", "/index.php"):
+            return True
+        if slug and slug.lower() not in canon_url.lower():
+            return True
+
+    # 2. OpenGraph URL check
+    og_url_match = re.search(r'<meta[^>]+property=[\'"]og:url[\'"][^>]+content=[\'"]([^\'"]+)[\'"]', html, re.I)
+    if og_url_match:
+        og_url = og_url_match.group(1).strip()
+        parsed_og = urlparse(og_url)
+        if parsed_og.path in ("", "/", "/index.html", "/index.php"):
+            return True
+        if slug and slug.lower() not in og_url.lower():
+            return True
+
+    # 3. Title tag check
+    title_match = re.search(r'<title>(.*?)</title>', html, re.I | re.S)
+    if title_match:
+        title = title_match.group(1).strip().lower()
+        if any(err in title for err in ["404", "not found", "page not found", "error", "oops", "quick check", "just a moment", "attention required"]):
+            return True
+        if series_title:
+            words = [
+                w.lower() for w in re.split(r'[^a-zA-Z0-9]+', series_title)
+                if len(w) >= 3 and w.lower() not in {"the", "and", "part", "season", "series", "watch", "online", "anime", "free", "sub", "dub", "hd"}
+            ]
+            if words and not any(w in title for w in words):
+                return True
+
+    return False
+
+
+def extract_seasons_from_page_content(html: str, pattern: EpisodePattern) -> List[int]:
+    """
+    Extract all season numbers present on the webpage HTML.
+    Supports query parameters (?s=1, ?season=2), season navigation links/pills/buttons,
+    and path-based season slugs.
+    """
+    if not html:
+        return [pattern.season_number] if pattern.season_number else [1]
+
+    import html as html_lib
+    unescaped = html_lib.unescape(html)
+    found = set()
+
+    domain = (pattern.parsed_url.netloc or '').lower() if pattern and pattern.parsed_url else ''
+    if any(k in domain for k in ('netout', 'vidout', 'watchout')):
+        series_id = None
+        m_id = re.search(r'(?:watch/)?tv/(\d+)', pattern.lead_path or pattern.original_url, re.I)
+        if m_id:
+            series_id = m_id.group(1)
+        elif pattern.query_params and 'tv' in pattern.query_params:
+            series_id = pattern.query_params['tv'][0]
+        if series_id:
+            try:
+                import urllib.request, json
+                for tmdb_u in [f'https://db.wecollege.net/3/tv/{series_id}', f'https://api.cinewave.qzz.io/api/tmdb?path=/tv/{series_id}']:
+                    try:
+                        req = urllib.request.Request(tmdb_u, headers={'User-Agent': 'Mozilla/5.0'})
+                        with urllib.request.urlopen(req, timeout=4) as r:
+                            data = json.loads(r.read().decode('utf-8'))
+                            for s in data.get('seasons', []):
+                                s_num = s.get('season_number', 0)
+                                if s_num > 0:
+                                    found.add(s_num)
+                            if found:
+                                return sorted(list(found))
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+
+    # 1. Query parameters in href or data attributes matching series
+    for m in re.findall(r'[?&](?:s|season|sid|s_num)=(\d+)', unescaped, re.I):
+        try:
+            s = int(m)
+            if 1 <= s <= 100:
+                found.add(s)
+        except ValueError:
+            pass
+
+    # 2. Season pills, buttons, tabs, options
+    for m in re.findall(r'(?:title|aria-label|data-season|data-s)=["\'](?:Season\s*)?(\d+)["\']', unescaped, re.I):
+        try:
+            s = int(m)
+            if 1 <= s <= 100:
+                found.add(s)
+        except ValueError:
+            pass
+
+    for m in re.findall(r'class=["\'][^"\']*(?:season|pill|tab|select)[^"\']*["\'][^>]*>\s*(?:Season\s*|S)(\d+)', unescaped, re.I):
+        try:
+            s = int(m)
+            if 1 <= s <= 100:
+                found.add(s)
+        except ValueError:
+            pass
+
+    # 3. Path-based season slugs if pattern is path-based
+    slug = ""
+    if pattern.lead_path:
+        segments = [s for s in pattern.lead_path.strip('/').split('/') if s]
+        slug = segments[-1] if segments else ""
+    if slug:
+        slug_esc = re.escape(slug)
+        for m in re.findall(rf'{slug_esc}[-_/]+(?:season|s)[-_/]?(\d+)', unescaped, re.I):
+            try:
+                s = int(m)
+                if 1 <= s <= 100:
+                    found.add(s)
+            except ValueError:
+                pass
+
+    # 4. Total seasons badge (e.g. <span class="eps-count-s">3 seasons</span>)
+    for m in re.finditer(r'class=["\'][^"\']*(?:eps-count|season-count|total-season)[^"\']*["\'][^>]*>\s*(\d+)\s*seasons?', unescaped, re.I):
+        try:
+            tot = int(m.group(1))
+            if 1 <= tot <= 50:
+                for s in range(1, tot + 1):
+                    found.add(s)
+        except ValueError:
+            pass
+
+    if pattern.season_number:
+        found.add(pattern.season_number)
+
+    return sorted(list(found)) if found else ([pattern.season_number] if pattern.season_number else [1])
+
+
+def extract_episodes_and_titles(
+    html: str,
+    pattern: EpisodePattern,
+    season_number: Optional[int] = None
+) -> Tuple[List[int], dict]:
+    """
+    Extract episode numbers and clean titles present on the webpage HTML matching the series pattern and season.
+    Returns (sorted_episode_numbers, {ep_num: title_string}).
+    """
+    if not html:
+        return [pattern.current_episode], {}
+
+    import html as html_module
+    unescaped = html_module.unescape(html)
+    found = set()
+    titles = {}
+
+    slug = ""
+    if pattern.lead_path:
+        segments = [s for s in pattern.lead_path.strip('/').split('/') if s]
+        slug = segments[-1] if segments else ""
+
+    target_season = season_number if season_number is not None else pattern.season_number
+
+    domain = (pattern.parsed_url.netloc or '').lower() if pattern and pattern.parsed_url else ''
+    if any(k in domain for k in ('netout', 'vidout', 'watchout')):
+        series_id = None
+        m_id = re.search(r'(?:watch/)?tv/(\d+)', pattern.lead_path or pattern.original_url, re.I)
+        if m_id:
+            series_id = m_id.group(1)
+        elif pattern.query_params and 'tv' in pattern.query_params:
+            series_id = pattern.query_params['tv'][0]
+
+        s_num = target_season or 1
+        if series_id:
+            try:
+                import urllib.request, json
+                gh_url = f'https://raw.githubusercontent.com/Watchout2025/api/refs/heads/main/hls/tv/{series_id}/S{s_num}.json'
+                req = urllib.request.Request(gh_url, headers={'User-Agent': 'Mozilla/5.0'})
+                with urllib.request.urlopen(req, timeout=4) as r:
+                    if r.status == 200:
+                        ep_map = json.loads(r.read().decode('utf-8'))
+                        for k in ep_map.keys():
+                            try:
+                                ep_int = int(str(k).replace('E', '').replace('e', ''))
+                                found.add(ep_int)
+                            except ValueError:
+                                pass
+            except Exception:
+                pass
+        if found:
+            return sorted(list(found)), titles
+
+    # Pattern A: Card / Link parsing (<a ... href="...">...</a>)
+    card_pattern = r'<a[^>]+href=["\']([^"\']+)["\'][^>]*>(.*?)</a>'
+    for href, card_inner in re.findall(card_pattern, unescaped, re.S | re.I):
+        try:
+            clean_href = html_module.unescape(href)
+            p_href = urlparse(clean_href)
+            qs = parse_qs(p_href.query.replace('&amp;', '&'))
+            ep_val = None
+            s_val = None
+            for ek in ['e', 'ep', 'episode', 'ep_num', 'ep_id', 'eid']:
+                if ek in qs and qs[ek] and qs[ek][0].isdigit():
+                    ep_val = int(qs[ek][0])
+                    break
+            for sk in ['s', 'season', 'sid', 's_num']:
+                if sk in qs and qs[sk] and qs[sk][0].isdigit():
+                    s_val = int(qs[sk][0])
+                    break
+
+            if ep_val is not None and 0 <= ep_val <= 2000:
+                if target_season is not None and s_val is not None and s_val != target_season:
+                    continue
+                found.add(ep_val)
+                t_match = re.search(r'class=["\'][^"\']*(?:ep-card__t|title|name|ep-name)[^"\']*["\']>([^<]+)<', card_inner, re.I)
+                if t_match:
+                    t = t_match.group(1).strip()
+                    if t and not re.match(r'^Season\s*\d+$', t, re.I) and not titles.get(ep_val):
+                        titles[ep_val] = t
+        except Exception:
+            pass
+
+    # Pattern B: Title attributes on <a> tags with href
+    title_attr_pattern = r'<a[^>]+href=["\']([^"\']+)["\'][^>]+title=["\']([^"\']+)["\']'
+    for href, title_attr in re.findall(title_attr_pattern, unescaped, re.I):
+        try:
+            clean_href = html_module.unescape(href)
+            p_href = urlparse(clean_href)
+            qs = parse_qs(p_href.query.replace('&amp;', '&'))
+            ep_val = None
+            s_val = None
+            for ek in ['e', 'ep', 'episode', 'ep_num', 'ep_id', 'eid']:
+                if ek in qs and qs[ek] and qs[ek][0].isdigit():
+                    ep_val = int(qs[ek][0])
+                    break
+            for sk in ['s', 'season', 'sid', 's_num']:
+                if sk in qs and qs[sk] and qs[sk][0].isdigit():
+                    s_val = int(qs[sk][0])
+                    break
+
+            if ep_val is not None and 0 <= ep_val <= 2000:
+                if target_season is not None and s_val is not None and s_val != target_season:
+                    continue
+                found.add(ep_val)
+                clean_t = re.sub(
+                    r'^(?:Season\s*\d+\s*[-•·–]\s*)?(?:E(?:pisode)?\s*\d+\s*[-•·–]\s*)',
+                    '',
+                    title_attr,
+                    flags=re.I
+                ).strip()
+                if clean_t and clean_t.lower() != f"episode {ep_val}" and not re.match(r'^Season\s*\d+$', clean_t, re.I) and not titles.get(ep_val):
+                    titles[ep_val] = clean_t
+        except Exception:
+            pass
+
+    # Pattern C: Direct query parameter regex matching if no cards matched
+    if not found and pattern.query_param_key:
+        k = re.escape(pattern.query_param_key)
+        if target_season is not None:
+            p1 = rf'[?&](?:s|season)={target_season}&(?:amp;)?{k}=(\d+)'
+            p2 = rf'[?&]{k}=(\d+)&(?:amp;)?(?:s|season)={target_season}(?:&|[^\d]|$)'
+            matches = re.findall(p1, unescaped) + re.findall(p2, unescaped)
+        else:
+            matches = (
+                re.findall(rf'(?:[?&]|&amp;){k}=(\d+)', html) +
+                re.findall(rf'[?&]{k}=(\d+)', unescaped)
+            )
+        for m in matches:
+            try:
+                num = int(m)
+                if 0 <= num <= 2000:
+                    found.add(num)
+            except ValueError:
+                pass
+
+    # Pattern D: Path slug matching
+    if not found and slug:
+        slug_esc = re.escape(slug)
+        pref = re.escape(pattern.prefix) if pattern.prefix else r'[-_/]?(?:episode|ep|e)[-_/]?'
+        suf = re.escape(pattern.suffix) if pattern.suffix else r'(?:/|\.[a-z0-9]+|$|["\'])'
+        matches = (
+            re.findall(rf'{slug_esc}{pref}(\d+){suf}', html, flags=re.I) +
+            re.findall(rf'{slug_esc}{pref}(\d+){suf}', unescaped, flags=re.I) +
+            re.findall(rf'{slug_esc}[-_/]+(?:episode|ep|e)[-_/]+(\d+)', html, flags=re.I) +
+            re.findall(rf'{slug_esc}[-_/]+(?:episode|ep|e)[-_/]+(\d+)', unescaped, flags=re.I)
+        )
+        for m in matches:
+            try:
+                num = int(m)
+                if 0 <= num <= 2000:
+                    found.add(num)
+            except ValueError:
+                pass
+
+    if target_season == pattern.season_number or target_season is None:
+        found.add(pattern.current_episode)
+
+    return sorted(list(found)), titles
+
+
+def extract_episodes_from_page_content(html: str, pattern: EpisodePattern) -> List[int]:
+    """
+    Extract episode numbers present on the webpage HTML matching the series pattern.
+    Guarantees extracted episodes belong to the current series slug, ignoring sidebar / recommended links.
+    """
+    eps, _ = extract_episodes_and_titles(html, pattern, pattern.season_number)
+    return eps
+
+
+def check_episode_exists(url: str, pattern: Optional[EpisodePattern] = None, timeout: float = 8.0) -> bool:
+    """Fast check whether an episode URL exists on the target web server, filtering out soft-404 homepages."""
+    domain = (urlparse(url).netloc or '').split(':')[0].lower()
+
+    if any(k in domain for k in ('netout', 'vidout', 'watchout')):
+        try:
+            import urllib.request, json
+            m_id = re.search(r'(?:watch/)?tv/(\d+)', url, re.I)
+            s_val, e_val = '1', '1'
+            if m_id:
+                m_se = re.search(r'S(\d+)/E(\d+)', url, re.I) or re.search(r'/(\d+)/(\d+)$', url)
+                if m_se:
+                    s_val, e_val = m_se.group(1), m_se.group(2)
+                series_id = m_id.group(1)
+            else:
+                qs = parse_qs(urlparse(url).query)
+                series_id = qs.get('tv', [None])[0]
+                s_val = qs.get('s', ['1'])[0]
+                e_val = qs.get('e', ['1'])[0]
+
+            if series_id:
+                gh_url = f'https://raw.githubusercontent.com/Watchout2025/api/refs/heads/main/hls/tv/{series_id}/S{s_val}.json'
+                req = urllib.request.Request(gh_url, headers={'User-Agent': 'Mozilla/5.0'})
+                with urllib.request.urlopen(req, timeout=3.0) as r:
+                    if r.status == 200:
+                        ep_map = json.loads(r.read().decode('utf-8'))
+                        return str(e_val) in ep_map or f"E{e_val}" in ep_map or int(e_val) in ep_map
+            return False
+        except Exception:
+            return False
+
+    # Try with curl_cffi first (bypasses Cloudflare)
+    try:
+        from curl_cffi import requests as c_requests
+        from curl_cffi.curl import CurlOpt
+        doh_ip = resolve_doh_ip(domain)
+        curl_opts = {}
+        if doh_ip:
+            curl_opts[CurlOpt.RESOLVE] = [f"{domain}:443:{doh_ip}"]
+        cookies = _domain_cookies.get(domain, {})
+        resp = c_requests.get(url, impersonate="chrome", timeout=timeout, cookies=cookies, allow_redirects=True, curl_options=curl_opts)
+        if resp.status_code == 200:
+            final_path = (urlparse(resp.url).path or '').strip()
+            if final_path in ('', '/', '/index.html', '/index.php'):
+                return False
+            if is_soft_404_or_home(resp.text, url, pattern):
+                return False
+            return True
+        return False
+    except Exception:
+        pass
+
+    # Fallback with standard urllib
+    try:
+        import urllib.request
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/124.0.0.0 Safari/537.36"
+                )
+            }
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            if response.status == 200:
+                final_url = response.geturl()
+                if urlparse(final_url).path in ('', '/', '/index.html', '/index.php'):
+                    return False
+                html = response.read().decode('utf-8', errors='ignore')
+                if is_soft_404_or_home(html, url, pattern):
+                    return False
+                return True
+            return False
+    except Exception:
+        return False
+
+
+def probe_series_range(
+    pattern: EpisodePattern,
+    max_forward: int = 50,
+    html: Optional[str] = None,
+    return_titles: bool = False
+):
+    """
+    Probe the website to determine the minimum and maximum available episodes in the series.
+    Returns (min_episode, max_episode) or (min_episode, max_episode, titles) if return_titles=True.
+    """
+    current = pattern.current_episode
+    ep_titles = {}
+
+    # Step 1: Attempt to extract episode links directly from the series page
+    try:
+        if not html:
+            html = fetch_page_html(pattern.original_url)
+        if html:
+            discovered, ep_titles = extract_episodes_and_titles(html, pattern, pattern.season_number)
+            if len(discovered) > 1:
+                cand_min, cand_max = min(discovered), max(discovered)
+                span = cand_max - cand_min + 1
+                density = len(discovered) / span if span > 0 else 0
+                # If sequence has multiple episodes and reasonable density, it's genuine!
+                if density >= 0.25 or len(discovered) >= 3:
+                    # If only a few episodes were found (e.g. current + next button on initial skeleton),
+                    # verify whether subsequent episode exists before accepting capped range
+                    if len(discovered) <= 3 and check_episode_exists(pattern.format_url(cand_max + 1), pattern=pattern):
+                        pass
+                    else:
+                        if return_titles:
+                            return cand_min, cand_max, ep_titles
+                        return cand_min, cand_max
+                elif check_episode_exists(pattern.format_url(cand_max), pattern=pattern):
+                    if return_titles:
+                        return cand_min, cand_max, ep_titles
+                    return cand_min, cand_max
+    except Exception:
+        pass
+
+    # Step 2: Fallback to probing downwards and upwards via HTTP checks
+    from concurrent.futures import ThreadPoolExecutor
+
+    batch_size = 5
+
+    # 1. Probe downwards to find starting episode (usually episode 1)
+    min_ep = current
+    if current > 1:
+        if check_episode_exists(pattern.format_url(1), pattern=pattern):
+            min_ep = 1
+        elif pattern.padding == 1 and check_episode_exists(pattern.format_url(1).replace(f"{pattern.prefix}1{pattern.suffix}", f"{pattern.prefix}01{pattern.suffix}"), pattern=pattern):
+            pattern.padding = 2
+            min_ep = 1
+        elif current > 2:
+            ep_cursor = current - 1
+            stopped = False
+            while not stopped and ep_cursor >= 1:
+                batch_start = max(1, ep_cursor - batch_size + 1)
+                batch = list(range(ep_cursor, batch_start - 1, -1))
+                if len(batch) == 1:
+                    target_ep = batch[0]
+                    u = pattern.format_url(target_ep)
+                    if check_episode_exists(u, pattern=pattern):
+                        min_ep = target_ep
+                    elif pattern.padding == 1 and target_ep < 10 and check_episode_exists(u.replace(f"{pattern.prefix}{target_ep}{pattern.suffix}", f"{pattern.prefix}0{target_ep}{pattern.suffix}"), pattern=pattern):
+                        pattern.padding = 2
+                        min_ep = target_ep
+                    else:
+                        break
+                else:
+                    with ThreadPoolExecutor(max_workers=len(batch)) as executor:
+                        futures = {ep: executor.submit(check_episode_exists, pattern.format_url(ep), pattern) for ep in batch}
+                        for ep in batch:
+                            try:
+                                exists = futures[ep].result()
+                            except Exception:
+                                exists = False
+                            if not exists and pattern.padding == 1 and ep < 10:
+                                alt_u = pattern.format_url(ep).replace(f"{pattern.prefix}{ep}{pattern.suffix}", f"{pattern.prefix}0{ep}{pattern.suffix}")
+                                exists = check_episode_exists(alt_u, pattern=pattern)
+                                if exists:
+                                    pattern.padding = 2
+                            if exists:
+                                min_ep = ep
+                            else:
+                                stopped = True
+                                break
+                if stopped:
+                    break
+                ep_cursor = batch_start - 1
+    elif current == 1:
+        if check_episode_exists(pattern.format_url(0), pattern=pattern):
+            min_ep = 0
+        else:
+            min_ep = 1
+
+    # 2. Probe upwards from current episode to find the latest released episode in batches
+    cand_max_seen = cand_max if 'cand_max' in locals() else current
+    cand_min_seen = cand_min if 'cand_min' in locals() else current
+    min_ep = min(min_ep, cand_min_seen)
+    max_ep = max(current, cand_max_seen)
+    ep_start = max_ep + 1
+    stopped = False
+
+    while not stopped and (ep_start - current) <= max_forward:
+        batch_end = min(ep_start + batch_size, current + max_forward + 1)
+        batch = list(range(ep_start, batch_end))
+        if not batch:
+            break
+
+        if len(batch) == 1:
+            if check_episode_exists(pattern.format_url(batch[0]), pattern=pattern):
+                max_ep = batch[0]
+                ep_start += 1
+            else:
+                break
+        else:
+            with ThreadPoolExecutor(max_workers=len(batch)) as executor:
+                futures = {ep: executor.submit(check_episode_exists, pattern.format_url(ep), pattern) for ep in batch}
+                for ep in batch:
+                    try:
+                        exists = futures[ep].result()
+                    except Exception:
+                        exists = False
+                    if exists:
+                        max_ep = ep
+                    else:
+                        stopped = True
+                        break
+            if stopped:
+                break
+            ep_start = batch_end
+
+    if return_titles:
+        return min_ep, max_ep, ep_titles
+    return min_ep, max_ep
+
+
+def parse_range_string(range_str: str, min_bound: int = 1, max_bound: int = 100) -> Optional[List[int]]:
+    """
+    Parse a range specification like '1-12', '5-9', '1, 3, 5-8', or 'all'.
+    Returns a sorted list of unique integers.
+    """
+    if not range_str or not range_str.strip():
+        return None
+
+    cleaned = range_str.strip().lower()
+    if cleaned in ('all', '*'):
+        return list(range(min_bound, max_bound + 1))
+
+    episodes = set()
+    parts = [p.strip() for p in cleaned.split(',') if p.strip()]
+
+    for part in parts:
+        if '-' in part:
+            sub = part.split('-')
+            if len(sub) == 2 and sub[0].strip().isdigit() and sub[1].strip().isdigit():
+                start, end = int(sub[0]), int(sub[1])
+                if start <= end:
+                    episodes.update(range(start, end + 1))
+                else:
+                    episodes.update(range(end, start + 1))
+        elif part.isdigit():
+            episodes.add(int(part))
+
+    return sorted(episodes) if episodes else None
+
+
+def probe_all_seasons(pattern: EpisodePattern, max_forward_episodes: int = 50) -> MultiSeasonSeries:
+    """
+    Probe the current season and all other available seasons (e.g. Season 1, Season 2, Season 3...)
+    on the website, returning a MultiSeasonSeries with complete episode ranges and titles for each season.
+    """
+    import html as html_lib
+
+    # 1. Fetch main page HTML first
+    html = fetch_page_html(pattern.original_url)
+
+    # Enrich main series title and poster if canonical metadata is present in HTML
+    canonical_title = None
+    poster_url = None
+    if html:
+        canonical_title = extract_canonical_show_title(html)
+        og_match = re.search(r'<meta[^>]+(?:property|name)=["\'](?:og:image|twitter:image)["\'][^>]+content=["\']([^"\']+)["\']', html, re.I)
+        if og_match:
+            poster_url = html_lib.unescape(og_match.group(1).strip())
+
+    effective_main_title = canonical_title or pattern.main_series_title or pattern.series_title
+
+    def _safe_probe(p, h=None):
+        res = probe_series_range(p, max_forward=max_forward_episodes, html=h, return_titles=True)
+        if isinstance(res, tuple):
+            if len(res) >= 3:
+                return res[0], res[1], res[2]
+            elif len(res) == 2:
+                return res[0], res[1], {}
+        return 1, 1, {}
+
+    # 2. Probe the current season first (using the fetched html!)
+    min_curr, max_curr, curr_titles = _safe_probe(pattern, html)
+    curr_season_num = pattern.season_number if pattern.season_number is not None else 1
+    curr_season_title = f"Season {curr_season_num}"
+
+    seasons_dict = {
+        curr_season_num: SeasonInfo(
+            season_number=curr_season_num,
+            season_title=curr_season_title,
+            pattern=pattern,
+            min_episode=min_curr,
+            max_episode=max_curr,
+            episode_titles=curr_titles
+        )
+    }
+
+    # 3. Extract other seasons discovered directly from page content
+    discovered_seasons = []
+    if html:
+        discovered_seasons = extract_seasons_from_page_content(html, pattern)
+
+    for s in discovered_seasons:
+        if s in seasons_dict:
+            continue
+        s_url = pattern.format_season_url(s, 1)
+        cand_p = detect_episode_pattern(s_url)
+        if not cand_p:
+            cand_p = pattern
+        cand_p.season_number = s
+
+        # Check if main page already had full episodes for season s
+        s_eps, s_titles = extract_episodes_and_titles(html, cand_p, season_number=s) if html else ([], {})
+        if len(s_eps) >= 4 and max(s_eps) - min(s_eps) + 1 == len(s_eps):
+            seasons_dict[s] = SeasonInfo(
+                season_number=s,
+                season_title=f"Season {s}",
+                pattern=cand_p,
+                min_episode=min(s_eps),
+                max_episode=max(s_eps),
+                episode_titles=s_titles
+            )
+        else:
+            # Fetch the season's page HTML to get full episode list & titles
+            s_html = fetch_page_html(s_url)
+            if s_html:
+                min_s, max_s, fetched_titles = _safe_probe(cand_p, s_html)
+                if s_eps and max_s < max(s_eps):
+                    max_s = max(s_eps)
+                    min_s = min(min_s, min(s_eps))
+                if s_titles:
+                    fetched_titles = {**s_titles, **fetched_titles}
+                seasons_dict[s] = SeasonInfo(
+                    season_number=s,
+                    season_title=f"Season {s}",
+                    pattern=cand_p,
+                    min_episode=min_s,
+                    max_episode=max_s,
+                    episode_titles=fetched_titles
+                )
+            elif s_eps:
+                seasons_dict[s] = SeasonInfo(
+                    season_number=s,
+                    season_title=f"Season {s}",
+                    pattern=cand_p,
+                    min_episode=min(s_eps),
+                    max_episode=max(s_eps),
+                    episode_titles=s_titles
+                )
+            elif check_episode_exists(s_url, pattern=cand_p):
+                seasons_dict[s] = SeasonInfo(
+                    season_number=s,
+                    season_title=f"Season {s}",
+                    pattern=cand_p,
+                    min_episode=1,
+                    max_episode=1,
+                    episode_titles={1: f"Season {s} Episode 1"}
+                )
+
+    # 4. Fallback checks for season 1 if not discovered
+    if len(seasons_dict) == 1 and curr_season_num > 1:
+        candidates = [
+            pattern.format_season_url(1, 1, omit_season_slug=True),
+            pattern.format_season_url(1, 1, omit_season_slug=False)
+        ]
+        for cand in candidates:
+            cand_p = detect_episode_pattern(cand)
+            if cand_p:
+                cand_p.padding = 1
+                cand_p.season_number = 1
+                if check_episode_exists(cand_p.format_url(1), pattern=cand_p):
+                    min_s, max_s, t_s = _safe_probe(cand_p)
+                    seasons_dict[1] = SeasonInfo(
+                        season_number=1,
+                        season_title="Season 1",
+                        pattern=cand_p,
+                        min_episode=min_s,
+                        max_episode=max_s,
+                        episode_titles=t_s
+                    )
+                    break
+
+    # 5. Fallback checks for forward seasons if pattern had no season in original URL
+    if pattern.season_number is None and 2 not in seasons_dict:
+        cand2 = pattern.format_season_url(2, 1)
+        cand2_p = detect_episode_pattern(cand2)
+        if cand2_p:
+            cand2_p.padding = 1
+            cand2_p.season_number = 2
+            if check_episode_exists(cand2_p.format_url(1), pattern=cand2_p):
+                min_2, max_2, t_2 = _safe_probe(cand2_p)
+                seasons_dict[2] = SeasonInfo(
+                    season_number=2,
+                    season_title="Season 2",
+                    pattern=cand2_p,
+                    min_episode=min_2,
+                    max_episode=max_2,
+                    episode_titles=t_2
+                )
+
+    sorted_seasons = [seasons_dict[k] for k in sorted(seasons_dict.keys())]
+    return MultiSeasonSeries(
+        main_title=effective_main_title,
+        current_season_number=curr_season_num,
+        seasons=sorted_seasons,
+        poster_url=poster_url
+    )

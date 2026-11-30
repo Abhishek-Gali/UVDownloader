@@ -1,0 +1,30 @@
+# Downloaded files
+downloads/*
+!downloads/.gitkeep
+test_downloads/
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+
+# Virtual environment
+venv/
+.venv/
+
+# IDE
+.idea/
+
+# OS
+.DS_Store
+
+# Build artifacts & caches
+build/
+dist/
+*.exe
+.pytest_cache/
+.hallmark/
+
+## Virtual environment ##
+venv/
