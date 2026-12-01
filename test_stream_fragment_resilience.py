@@ -552,5 +552,115 @@ class TestStreamFragmentResilienceAndTracking(unittest.TestCase):
             download._STREAM_CACHE.pop(test_url, None)
 
 
+class TestCurlCffiHlsRelay(unittest.TestCase):
+    """Tests for _get_impersonate_opts and _CurlCffiHlsRelay 403 fallback."""
+
+    def test_edge_browser_maps_to_chrome_impersonation(self):
+        """Edge cookies_from_browser should use modern chrome TLS impersonation, not legacy edge99/101."""
+        from unittest.mock import patch
+        with patch("yt_dlp.networking.impersonate.ImpersonateRequestHandler.__subclasses__", return_value=[object]):
+            opts = download._get_impersonate_opts("edge")
+        self.assertEqual(str(opts.get("impersonate")), "chrome")
+        self.assertEqual(opts.get("extractor_args", {}).get("generic", {}).get("impersonate"), ["chrome"])
+
+    def test_relay_rewrites_m3u8_and_proxies_segments(self):
+        """_CurlCffiHlsRelay rewrites playlists and serves segments via curl_cffi Chrome session."""
+        import urllib.request
+        from unittest.mock import MagicMock, patch
+
+        master_body = b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\n1080/index.m3u8?tok=1\n"
+        variant_body = b'#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="key.bin"\nseg0.ts\n'
+        seg_bytes = b"\x47\x40\x00\x10TS_DATA"
+
+        class _FakeResp:
+            def __init__(self, status_code, content, url, ctype):
+                self.status_code = status_code
+                self.content = content
+                self.url = url
+                self.headers = {"content-type": ctype}
+
+        def _fake_get(target_u, **kwargs):
+            if "master.m3u8" in target_u:
+                return _FakeResp(200, master_body, target_u, "application/vnd.apple.mpegurl")
+            if "1080/index.m3u8" in target_u:
+                return _FakeResp(200, variant_body, target_u, "application/vnd.apple.mpegurl")
+            return _FakeResp(200, seg_bytes, target_u, "video/mp2t")
+
+        fake_session = MagicMock()
+        fake_session.get.side_effect = _fake_get
+        fake_session.cookies = MagicMock()
+
+        with patch("curl_cffi.requests.Session", return_value=fake_session):
+            relay = download._CurlCffiHlsRelay(
+                stream_url="https://cdn.example.com/anime/master.m3u8?t=sub",
+                referer="https://megaplay.buzz/",
+            )
+            try:
+                with urllib.request.urlopen(relay.root_url, timeout=5) as r:
+                    rewritten_master = r.read().decode("utf-8")
+                self.assertIn("http://127.0.0.1:", rewritten_master)
+                self.assertIn("/hls/stream.m3u8?u=", rewritten_master)
+
+                variant_line = [ln for ln in rewritten_master.splitlines() if ln.startswith("http://")][0]
+                with urllib.request.urlopen(variant_line, timeout=5) as r2:
+                    rewritten_variant = r2.read().decode("utf-8")
+                self.assertIn('URI="http://127.0.0.1:', rewritten_variant)
+
+                seg_line = [ln for ln in rewritten_variant.splitlines() if ln.startswith("http://")][0]
+                with urllib.request.urlopen(seg_line, timeout=5) as r3:
+                    got_seg = r3.read()
+                self.assertEqual(got_seg, seg_bytes)
+            finally:
+                relay.close()
+
+    def test_download_single_video_falls_back_to_curl_cffi_relay_on_403(self):
+        """When yt-dlp hits HTTP 403 on a sniffed .m3u8, download_single_video retries via _CurlCffiHlsRelay."""
+        import tempfile
+        from unittest.mock import MagicMock, patch
+
+        seen_urls = []
+
+        class _FakeYdl:
+            def __init__(self, opts):
+                self.opts = opts
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def add_post_processor(self, *args, **kwargs):
+                pass
+
+            def extract_info(self, target_url, download=True):
+                seen_urls.append(target_url)
+                if target_url.startswith("https://"):
+                    raise Exception("ERROR: [generic] master.m3u8: HTTP Error 403: Forbidden")
+                return {"title": "Episode 2", "ext": "mp4"}
+
+        fake_relay = MagicMock()
+        fake_relay.root_url = "http://127.0.0.1:55555/hls/master.m3u8?u=abc"
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with (
+                patch("download.get_url_info", return_value=("video", {})),
+                patch("download.YoutubeDL", side_effect=_FakeYdl),
+                patch("download._CurlCffiHlsRelay", return_value=fake_relay),
+            ):
+                res = download.download_single_video(
+                    url="https://fetch.nexabloom.top/anime/abc/master.m3u8?t=sub",
+                    output_path=tmpdir,
+                    _auto_sniffed=True,
+                    source_address="0.0.0.0",
+                )
+
+        self.assertTrue(res.get("success"), msg=res)
+        self.assertEqual(len(seen_urls), 2)
+        self.assertTrue(seen_urls[0].startswith("https://"))
+        self.assertEqual(seen_urls[1], fake_relay.root_url)
+        fake_relay.close.assert_called_once()
+
+
 if __name__ == '__main__':
     unittest.main()

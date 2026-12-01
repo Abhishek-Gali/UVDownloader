@@ -636,7 +636,8 @@ def _get_impersonate_opts(cookies_from_browser: Optional[str] = None) -> Dict[st
         except Exception:
             pass
         if ImpersonateRequestHandler.__subclasses__():
-            target_name = cookies_from_browser or 'chrome'
+            b = (cookies_from_browser or '').lower().strip()
+            target_name = b if b in ('firefox', 'safari') else 'chrome'
             return {
                 'impersonate': ImpersonateTarget.from_str(target_name),
                 'extractor_args': {'generic': {'impersonate': [target_name]}},
@@ -644,6 +645,199 @@ def _get_impersonate_opts(cookies_from_browser: Optional[str] = None) -> Dict[st
     except Exception:
         pass
     return {}
+
+
+def _is_curl_cffi_available() -> bool:
+    """Return True if curl_cffi is importable for direct TLS-impersonated HLS relay."""
+    try:
+        from curl_cffi import requests as _cr  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+class _CurlCffiHlsRelay:
+    """Localhost HTTP relay that proxies HLS manifests and segments through curl_cffi (Chrome TLS)."""
+
+    def __init__(
+        self,
+        stream_url: str,
+        headers: Optional[Dict[str, str]] = None,
+        referer: Optional[str] = None,
+        cookie_file: Optional[str] = None,
+        source_address: Optional[str] = None,
+    ):
+        import base64
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from urllib.parse import parse_qs, urljoin, urlparse
+        from curl_cffi import requests as c_requests
+
+        try:
+            from curl_cffi.curl import CurlOpt
+        except Exception:
+            CurlOpt = None
+
+        self._server = None
+        self._thread = None
+
+        base_headers: Dict[str, str] = {}
+        for k, v in (headers or {}).items():
+            if not k or v is None:
+                continue
+            if k.lower() in ('host', 'content-length', 'connection', 'accept-encoding'):
+                continue
+            base_headers[k] = str(v)
+
+        if referer and not any(k.lower() == 'referer' for k in base_headers):
+            base_headers['Referer'] = referer
+        eff_ref = referer or next((v for k, v in base_headers.items() if k.lower() == 'referer'), None)
+        if eff_ref and not any(k.lower() == 'origin' for k in base_headers):
+            pr = urlparse(eff_ref)
+            if pr.netloc:
+                base_headers['Origin'] = f"{pr.scheme or 'https'}://{pr.netloc}"
+
+        cookie_entries = []
+        if cookie_file and os.path.isfile(cookie_file):
+            try:
+                from http.cookiejar import MozillaCookieJar
+                mjar = MozillaCookieJar(cookie_file)
+                mjar.load(ignore_discard=True, ignore_expires=True)
+                for c in mjar:
+                    cookie_entries.append((c.name, c.value, c.domain, c.path))
+            except Exception:
+                pass
+
+        curl_opts: Dict[Any, Any] = {}
+        if CurlOpt is not None:
+            if source_address == '0.0.0.0':
+                curl_opts[CurlOpt.IPRESOLVE] = 1
+            elif source_address == '::':
+                curl_opts[CurlOpt.IPRESOLVE] = 2
+
+        thread_local = threading.local()
+
+        def _get_session():
+            sess = getattr(thread_local, 'session', None)
+            if sess is None:
+                sess_kwargs: Dict[str, Any] = {'impersonate': 'chrome'}
+                if curl_opts:
+                    sess_kwargs['curl_options'] = curl_opts
+                sess = c_requests.Session(**sess_kwargs)
+                for cname, cval, cdom, cpath in cookie_entries:
+                    try:
+                        sess.cookies.set(cname, cval, domain=cdom, path=cpath)
+                    except Exception:
+                        pass
+                thread_local.session = sess
+            return sess
+
+        def _b64e(u: str) -> str:
+            return base64.urlsafe_b64encode(u.encode('utf-8')).decode('ascii')
+
+        def _b64d(b: str) -> str:
+            pad = '=' * ((4 - len(b) % 4) % 4)
+            return base64.urlsafe_b64decode((b + pad).encode('ascii')).decode('utf-8')
+
+        relay_port_holder = [0]
+
+        def _rewrite_m3u8(text: str, base_u: str) -> str:
+            port = relay_port_holder[0]
+
+            def _proxy_uri(raw_uri: str) -> str:
+                abs_u = urljoin(base_u, raw_uri.strip())
+                ext = 'stream.m3u8' if '.m3u8' in urlparse(abs_u).path.lower() else 'seg'
+                return f"http://127.0.0.1:{port}/hls/{ext}?u={_b64e(abs_u)}"
+
+            out_lines = []
+            for line in text.splitlines():
+                stripped = line.strip()
+                if not stripped:
+                    out_lines.append(line)
+                elif stripped.startswith('#'):
+                    if 'URI="' in line:
+                        line = re.sub(r'URI="([^"]+)"', lambda m: f'URI="{_proxy_uri(m.group(1))}"', line)
+                    out_lines.append(line)
+                else:
+                    out_lines.append(_proxy_uri(stripped))
+            return '\n'.join(out_lines) + ('\n' if text.endswith('\n') else '')
+
+        class _RelayHandler(BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+
+            def log_message(self, format, *args):
+                return
+
+            def do_GET(self):
+                parsed = urlparse(self.path)
+                qs = parse_qs(parsed.query)
+                b64_u = (qs.get('u') or [None])[0]
+                if not b64_u:
+                    self.send_error(400, 'Missing u parameter')
+                    return
+                try:
+                    target_u = _b64d(b64_u)
+                except Exception:
+                    self.send_error(400, 'Invalid u parameter')
+                    return
+
+                try:
+                    sess = _get_session()
+                    resp = sess.get(
+                        target_u,
+                        headers=base_headers,
+                        allow_redirects=True,
+                        timeout=25,
+                    )
+                except Exception as exc:
+                    body = str(exc).encode('utf-8', errors='replace')
+                    self.send_response(502)
+                    self.send_header('Content-Length', str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                ctype = (resp.headers.get('content-type') or 'application/octet-stream').split(';')[0].strip()
+                final_u = str(resp.url or target_u)
+                body = resp.content or b''
+
+                if resp.status_code in (200, 206):
+                    is_m3u8 = (
+                        'mpegurl' in ctype.lower()
+                        or '.m3u8' in urlparse(final_u).path.lower()
+                        or body.lstrip().startswith(b'#EXTM3U')
+                    )
+                    if is_m3u8:
+                        rewritten = _rewrite_m3u8(body.decode('utf-8', errors='replace'), final_u)
+                        body = rewritten.encode('utf-8')
+                        ctype = 'application/vnd.apple.mpegurl'
+
+                self.send_response(resp.status_code)
+                self.send_header('Content-Type', ctype)
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        class _ThreadedServer(ThreadingHTTPServer):
+            daemon_threads = True
+            allow_reuse_address = True
+
+        self._server = _ThreadedServer(('127.0.0.1', 0), _RelayHandler)
+        relay_port_holder[0] = self._server.server_address[1]
+        self.root_url = f"http://127.0.0.1:{relay_port_holder[0]}/hls/master.m3u8?u={_b64e(stream_url)}"
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True, name='CurlCffiHlsRelay')
+        self._thread.start()
+
+    def close(self):
+        if self._server is not None:
+            try:
+                self._server.shutdown()
+            except Exception:
+                pass
+            try:
+                self._server.server_close()
+            except Exception:
+                pass
+            self._server = None
 
 
 def _make_cache_key(
@@ -2470,6 +2664,7 @@ def download_single_video(
     _hls_ffmpeg_fallback: bool = False,
     _subtitle_fallback_attempted: bool = False,
     _mkv_fallback_attempted: bool = False,
+    _curl_cffi_relay_attempted: bool = False,
 ) -> dict:
     """
     Download a single video, playlist, or channel from YouTube or any supported site.
@@ -2848,9 +3043,25 @@ def download_single_video(
 
     for attempt in range(1, MAX_RETRIES + 1):
 
+        hls_relay = None
+        download_target_url = url
         try:
+            if _curl_cffi_relay_attempted and _is_curl_cffi_available():
+                try:
+                    hls_relay = _CurlCffiHlsRelay(
+                        stream_url=url,
+                        headers=custom_headers,
+                        referer=referer,
+                        cookie_file=cookie_file,
+                        source_address=source_address,
+                    )
+                    download_target_url = hls_relay.root_url
+                except Exception:
+                    hls_relay = None
+                    download_target_url = url
+
             with YoutubeDL(downloader_options) as ydl:
-                if is_generic_stream:
+                if is_generic_stream and not hls_relay:
                     _attach_stream_query_forwarder(ydl, url)
 
                 ydl.add_post_processor(
@@ -2886,7 +3097,7 @@ def download_single_video(
                     }
 
                 download_result = ydl.extract_info(
-                    url,
+                    download_target_url,
                     download=True
                 )
 
@@ -3328,8 +3539,8 @@ def download_single_video(
                 or "HTTP Error 410" in err_str
                 or ("403" in err_str and "Forbidden" in err_str)
             )
-            if is_cf_or_403 and _auto_sniffed:
-                if not source_address:
+            if is_cf_or_403 and (_auto_sniffed or _is_stream_manifest_url(url)):
+                if _auto_sniffed and not source_address:
                     print(f"\n🔄 [Thread {thread_id}] HTTP 403/Cloudflare detected on streaming CDN. Retrying with IPv4 socket binding...")
                     return download_single_video(
                         url=url,
@@ -3355,8 +3566,37 @@ def download_single_video(
                         _hls_ffmpeg_fallback=_hls_ffmpeg_fallback,
                         _subtitle_fallback_attempted=_subtitle_fallback_attempted,
                         _mkv_fallback_attempted=_mkv_fallback_attempted,
+                        _curl_cffi_relay_attempted=_curl_cffi_relay_attempted,
                     )
-                if _origin_page_url and not _resniff_attempted and is_sniffer_available():
+                if not _curl_cffi_relay_attempted and _is_stream_manifest_url(url) and _is_curl_cffi_available():
+                    print(f"\n🔄 [Thread {thread_id}] HTTP 403/Cloudflare on HLS manifest. Routing stream through curl_cffi Chrome TLS relay...")
+                    return download_single_video(
+                        url=url,
+                        output_path=output_path,
+                        thread_id=thread_id,
+                        audio_only=audio_only,
+                        max_resolution=max_resolution,
+                        cookie_file=cookie_file,
+                        cookies_from_browser=cookies_from_browser,
+                        referer=referer,
+                        custom_headers=custom_headers,
+                        custom_title=custom_title,
+                        _auto_sniffed=_auto_sniffed,
+                        source_address=source_address,
+                        max_workers=max_workers,
+                        embed_subtitles=embed_subtitles,
+                        progress_callback=progress_callback,
+                        external_subtitles=external_subtitles,
+                        cancel_event=cancel_event,
+                        _origin_page_url=_origin_page_url,
+                        _resniff_attempted=_resniff_attempted,
+                        browser_mode=browser_mode,
+                        _hls_ffmpeg_fallback=_hls_ffmpeg_fallback,
+                        _subtitle_fallback_attempted=_subtitle_fallback_attempted,
+                        _mkv_fallback_attempted=_mkv_fallback_attempted,
+                        _curl_cffi_relay_attempted=True,
+                    )
+                if _auto_sniffed and _origin_page_url and not _resniff_attempted and is_sniffer_available():
                     print(f"\n🔄 [Thread {thread_id}] Stream token/session expired or blocked. Re-sniffing fresh stream URL...")
                     resniffed = _execute_stream_sniff(
                         url=_origin_page_url,
@@ -3433,6 +3673,9 @@ def download_single_video(
                         f"Last error: {str(last_exception)}"
                     )
                 }
+        finally:
+            if hls_relay is not None:
+                hls_relay.close()
 
     return {
         'url': url,
