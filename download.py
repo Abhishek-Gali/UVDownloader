@@ -451,7 +451,14 @@ class ClaudeLiveProgressTracker:
                 self._render()
                 self.last_render_time = now
 
-    def item_completed(self, thread_id: int, title: str, size_bytes: Optional[int] = None, fragments: Optional[dict] = None):
+    def item_completed(
+        self,
+        thread_id: int,
+        title: str,
+        size_bytes: Optional[int] = None,
+        fragments: Optional[dict] = None,
+        success: bool = True,
+    ):
         with self.lock:
             self.completed_items += 1
             if self.is_tty:
@@ -469,7 +476,8 @@ class ClaudeLiveProgressTracker:
                         frag_suffix = f" {C_AMBER}[🧩 {rec}/{tot} frags, {len(skp)} skipped]{C_RESET}"
                     else:
                         frag_suffix = f" {C_MINT}[🧩 {tot}/{tot} frags 100%]{C_RESET}"
-            safe_print(f"  {C_MINT}✔{C_RESET} [{self.completed_items}/{self.total_items}] {clean_t}{sz_str}{frag_suffix}")
+            icon = f"{C_MINT}✔{C_RESET}" if success else f"{C_ROSE}❌{C_RESET}"
+            safe_print(f"  {icon} [{self.completed_items}/{self.total_items}] {clean_t}{sz_str}{frag_suffix}")
             if self.is_tty:
                 self._render()
 
@@ -1610,6 +1618,11 @@ def embed_soft_subtitles(
     if not video_file or not os.path.isfile(video_file) or not subtitle_tracks:
         return False
 
+    import shutil
+    if not shutil.which("ffmpeg"):
+        safe_print(f"⚠️  [Thread {thread_id}] FFmpeg not found on PATH; skipping subtitle embedding (install FFmpeg to enable soft subtitles).")
+        return False
+
     if has_subtitle_stream(video_file):
         return True
 
@@ -1912,6 +1925,9 @@ def _execute_stream_sniff(
             safe_print(f"⚡ [Thread {thread_id}] Instant stream resolved from background prefetcher (0s wait)!\n")
         else:
             sniff_result = sniff_stream(url)
+            if not (sniff_result and sniff_result.get('stream_url')):
+                time.sleep(1.5)
+                sniff_result = sniff_stream(url, timeout=45)
 
         if sniff_result and sniff_result.get('stream_url'):
             sniffed_stream_url = sniff_result['stream_url']
@@ -2938,7 +2954,9 @@ def download_content(
         temp_cookie_file = extract_and_export_browser_cookies(cookies_from_browser)
         if temp_cookie_file:
             effective_cookie_file = temp_cookie_file
-            effective_cookies_from_browser = None
+        # Whether extraction succeeded (using temp_cookie_file) or failed (e.g. Windows DPAPI lock),
+        # avoid repeating browser cookie extraction in every worker thread.
+        effective_cookies_from_browser = None
 
     cli_tracker = None
     if progress_callback is None and _IS_TTY:
@@ -3025,7 +3043,8 @@ def download_content(
                         thread_id=i + 1,
                         title=result.get('title') or url,
                         size_bytes=result.get('filesize'),
-                        fragments=result.get('fragments')
+                        fragments=result.get('fragments'),
+                        success=bool(result.get('success')),
                     )
                 else:
                     safe_print(result['message'])
