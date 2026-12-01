@@ -20,8 +20,9 @@ import re
 import shlex
 import time
 import threading
+import urllib.request
 from typing import Optional, List, Dict, Tuple, Any
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, urlencode
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # ---------------------------------------------------------------------------
@@ -29,9 +30,10 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # ---------------------------------------------------------------------------
 class FragmentStatsTracker:
     """Thread-safe stream fragment integrity and missing fragment tracker."""
-    def __init__(self):
+    def __init__(self, max_entries: int = 200):
         self._lock = threading.Lock()
-        self._streams = {}  # norm_key -> {'total': int, 'received': int, 'skipped': set(), 'title': str}
+        self._streams = {}  # norm_key -> {'total': int, 'received_indices': set(), 'received': int, 'skipped': set(), 'title': str}
+        self._max_entries = max_entries
 
     def _norm(self, key: Optional[str]) -> str:
         if not key:
@@ -43,8 +45,12 @@ class FragmentStatsTracker:
             return
         with self._lock:
             k = self._norm(filename)
+            if len(self._streams) >= self._max_entries and k not in self._streams:
+                oldest = next(iter(self._streams))
+                self._streams.pop(oldest, None)
             self._streams[k] = {
                 'total': total_frags,
+                'received_indices': set(),
                 'received': 0,
                 'skipped': set(),
                 'title': title or os.path.basename(filename)
@@ -55,10 +61,16 @@ class FragmentStatsTracker:
             return
         with self._lock:
             k = self._norm(filename)
-            if k in self._streams:
-                self._streams[k]['received'] += 1
-                if frag_index in self._streams[k]['skipped']:
-                    self._streams[k]['skipped'].discard(frag_index)
+            st = self._streams.get(k)
+            if st is None:
+                return
+            if frag_index is not None:
+                if frag_index not in st['received_indices']:
+                    st['received_indices'].add(frag_index)
+                    st['received'] += 1
+                st['skipped'].discard(frag_index)
+            else:
+                st['received'] += 1
 
     def record_skipped(self, filename: Optional[str], frag_index: int):
         with self._lock:
@@ -67,43 +79,47 @@ class FragmentStatsTracker:
                 if k in self._streams:
                     self._streams[k]['skipped'].add(frag_index)
                     return
-            # Fallback to the most recent active stream
+            # Fallback to the most recent active stream only if no filename was supplied
             if self._streams:
                 latest_k = list(self._streams.keys())[-1]
                 self._streams[latest_k]['skipped'].add(frag_index)
+
+    def _format_stats(self, st: dict) -> dict:
+        return {
+            'total': st['total'],
+            'received': st['received'],
+            'skipped': sorted(list(st['skipped'])),
+            'title': st['title']
+        }
 
     def get_stats(self, filename: Optional[str]) -> Optional[dict]:
         with self._lock:
             k = self._norm(filename)
             if k in self._streams:
-                st = self._streams[k]
-                return {
-                    'total': st['total'],
-                    'received': st['received'],
-                    'skipped': sorted(list(st['skipped'])),
-                    'title': st['title']
-                }
+                return self._format_stats(self._streams[k])
             if filename:
                 b_target = os.path.basename(filename).lower()
-                for key_name, st in self._streams.items():
-                    if os.path.basename(key_name) == b_target or b_target in key_name or key_name in b_target:
-                        return {
-                            'total': st['total'],
-                            'received': st['received'],
-                            'skipped': sorted(list(st['skipped'])),
-                            'title': st['title']
-                        }
+                stem_target = os.path.splitext(b_target)[0]
+                for key_name, st in reversed(list(self._streams.items())):
+                    b_key = os.path.basename(key_name)
+                    if b_key == b_target or b_target in key_name or key_name in b_target:
+                        return self._format_stats(st)
+                    if stem_target and stem_target in b_key:
+                        return self._format_stats(st)
             if len(self._streams) == 1:
                 st = next(iter(self._streams.values()))
-                return {
-                    'total': st['total'],
-                    'received': st['received'],
-                    'skipped': sorted(list(st['skipped'])),
-                    'title': st['title']
-                }
+                return self._format_stats(st)
             return None
 
+    def clear_stream(self, filename: Optional[str]) -> None:
+        if not filename:
+            return
+        with self._lock:
+            k = self._norm(filename)
+            self._streams.pop(k, None)
+
 _STREAM_FRAGMENT_TRACKER = FragmentStatsTracker()
+_FRAG_THREAD_LOCAL = threading.local()
 
 try:
     from yt_dlp.downloader.fragment import FragmentFD, HttpQuietDownloader
@@ -112,13 +128,24 @@ try:
     def _is_cancel_exc(exc: BaseException) -> bool:
         return isinstance(exc, DownloadCancelled) or "Download cancelled by user" in str(exc)
 
-    # 1. Resilient HTTP quiet downloader for fragments (catches 'Did not get any data blocks' and retries)
+    # 1. Thread-safe resilient HTTP quiet downloader for fragments
     _orig_quiet_real_download = HttpQuietDownloader.real_download
+    _orig_quiet_report_error = getattr(HttpQuietDownloader, 'report_error', None)
+
+    def _thread_safe_report_error(self, msg, *args, **kwargs):
+        if getattr(_FRAG_THREAD_LOCAL, 'suppress_empty_blocks', False) and 'Did not get any data blocks' in str(msg):
+            raise DownloadError(msg)
+        if _orig_quiet_report_error:
+            return _orig_quiet_report_error(self, msg, *args, **kwargs)
+        return None
+
+    if _orig_quiet_report_error:
+        HttpQuietDownloader.report_error = _thread_safe_report_error
 
     def _resilient_quiet_real_download(self, filename, info_dict):
-        max_retries = 3
-        orig_report_error = getattr(self, 'report_error', None)
+        max_retries = 2
         for attempt in range(1, max_retries + 1):
+            _FRAG_THREAD_LOCAL.suppress_empty_blocks = (attempt < max_retries)
             try:
                 tmp = self.temp_name(filename)
                 if os.path.exists(tmp) and os.path.getsize(tmp) == 0:
@@ -127,16 +154,6 @@ try:
                     except OSError:
                         pass
 
-                # Temporarily silence 'Did not get any data blocks' on early attempts
-                if attempt < max_retries and orig_report_error:
-                    def silent_report_error(msg, *args, **kwargs):
-                        if 'Did not get any data blocks' in str(msg):
-                            raise DownloadError(msg)
-                        return orig_report_error(msg, *args, **kwargs)
-                    self.report_error = silent_report_error
-                elif orig_report_error:
-                    self.report_error = orig_report_error
-
                 res = _orig_quiet_real_download(self, filename, info_dict)
                 if res:
                     return True
@@ -144,21 +161,20 @@ try:
                 if _is_cancel_exc(exc) or attempt == max_retries:
                     raise
             finally:
-                if orig_report_error:
-                    self.report_error = orig_report_error
+                _FRAG_THREAD_LOCAL.suppress_empty_blocks = False
 
             if attempt < max_retries:
-                time.sleep(0.4 * attempt)
+                time.sleep(0.35 * attempt)
         return False
 
     HttpQuietDownloader.real_download = _resilient_quiet_real_download
 
-    # 2. Resilient fragment downloader with backoff and temp file cleanup
+    # 2. Thread-safe resilient fragment downloader (short local transient retry; preserves non-empty .part for resume)
     _orig_download_fragment = FragmentFD._download_fragment
 
     def _resilient_download_fragment(self, ctx, frag_url, info_dict, headers=None, request_data=None):
-        self._current_filename = ctx.get('filename')
-        max_attempts = 6
+        _FRAG_THREAD_LOCAL.current_filename = ctx.get('filename')
+        max_attempts = 3
         frag_index = ctx.get('fragment_index', '?')
         fragment_filename = '%s-Frag%d' % (ctx['tmpfilename'], frag_index) if isinstance(frag_index, int) else None
 
@@ -178,18 +194,17 @@ try:
             except Exception as exc:
                 if _is_cancel_exc(exc):
                     raise
-                # Catch DownloadError ('Did not get any data blocks', dropped connection, timeout, etc.)
-                pass
 
             if attempt < max_attempts:
                 if fragment_filename:
                     tmp_fn = self.temp_name(fragment_filename)
-                    if os.path.exists(tmp_fn):
+                    # Only remove empty 0-byte temp files so valid partial data can resume
+                    if os.path.exists(tmp_fn) and os.path.getsize(tmp_fn) == 0:
                         try:
                             os.remove(tmp_fn)
                         except OSError:
                             pass
-                backoff = min(0.8 * (1.5 ** (attempt - 1)), 6.0)
+                backoff = 0.6
                 try:
                     self.to_screen(
                         f"[download] Fragment {frag_index} failed / empty blocks; "
@@ -203,10 +218,10 @@ try:
 
     FragmentFD._download_fragment = _resilient_download_fragment
 
-    # 3. Track fragment lifecycle
+    # 3. Track fragment lifecycle using thread-local filename attribution
     _orig_prepare_frag_download = FragmentFD._prepare_frag_download
     def _tracked_prepare_frag_download(self, ctx):
-        self._current_filename = ctx.get('filename')
+        _FRAG_THREAD_LOCAL.current_filename = ctx.get('filename')
         tot = ctx.get('total_frags', 0)
         _STREAM_FRAGMENT_TRACKER.start_stream(ctx.get('filename'), tot)
         return _orig_prepare_frag_download(self, ctx)
@@ -220,7 +235,7 @@ try:
 
     _orig_report_skip_fragment = FragmentFD.report_skip_fragment
     def _tracked_report_skip_fragment(self, frag_index, err=None):
-        fn = getattr(self, '_current_filename', None)
+        fn = getattr(_FRAG_THREAD_LOCAL, 'current_filename', None) or getattr(self, '_current_filename', None)
         _STREAM_FRAGMENT_TRACKER.record_skipped(fn, frag_index)
         return _orig_report_skip_fragment(self, frag_index, err=err)
     FragmentFD.report_skip_fragment = _tracked_report_skip_fragment
@@ -265,7 +280,8 @@ def sanitize_folder_name(name: str) -> str:
 def sanitize_path(path: str) -> str:
     """
     Sanitize an absolute or relative directory path so every component
-    is valid on Windows/Linux/macOS filesystems while preserving drive letters (e.g. E:).
+    is valid on Windows/Linux/macOS filesystems while preserving drive letters (e.g. E:)
+    and relative traversal segments (. and ..).
     """
     if not path:
         return path
@@ -273,7 +289,7 @@ def sanitize_path(path: str) -> str:
     drive, rest = os.path.splitdrive(norm)
     is_posix_abs = not drive and norm.startswith(os.sep)
     parts = [p for p in re.split(r'[\\/]+', rest) if p]
-    clean_parts = [sanitize_folder_name(p) for p in parts]
+    clean_parts = [p if p in ('.', '..') else sanitize_folder_name(p) for p in parts]
     if drive:
         return os.path.join(drive + os.sep, *clean_parts)
     if is_posix_abs:
@@ -282,24 +298,36 @@ def sanitize_path(path: str) -> str:
 
 def extract_and_export_browser_cookies(browser_name: str) -> Optional[str]:
     """
-    Safely close the browser (to release SQLite/DPAPI file locks), extract cookies once
-    before multi-threaded execution, and save to a temporary Netscape-format cookie file.
-    Returns the path to the temporary cookie file, or None if unavailable.
+    Extract browser cookies once before multi-threaded execution and save to a
+    temporary Netscape-format cookie file. Tries non-destructive extraction first
+    without killing the user's open browser windows.
     """
     if not browser_name:
         return None
-    try:
-        from browser_launcher import close_browser
-        safe_print(f"🔒 [Cookie Auth] Closing {browser_name.title()} automatically to unlock session cookies...")
-        close_browser(browser_name)
-    except Exception:
-        pass
     try:
         from yt_dlp.cookies import extract_cookies_from_browser
         import tempfile
         from http.cookiejar import MozillaCookieJar
 
-        jar = extract_cookies_from_browser(browser_name)
+        jar = None
+        try:
+            jar = extract_cookies_from_browser(browser_name)
+        except Exception as first_exc:
+            err_l = str(first_exc).lower()
+            if any(k in err_l for k in ("database is locked", "could not copy", "permission", "being used by another process")):
+                safe_print(
+                    f"⚠️  [Cookie Auth] {browser_name.title()}'s cookie database is locked by an active browser process.\n"
+                    f"   Tip: Close {browser_name.title()} manually, or use cookies.txt / Copy as cURL if extraction fails."
+                )
+                try:
+                    from browser_launcher import close_browser
+                    close_browser(browser_name, force_kill_all=False)
+                except Exception:
+                    pass
+                jar = extract_cookies_from_browser(browser_name)
+            else:
+                raise
+
         if not jar or len(jar) == 0:
             return None
         fd, path = tempfile.mkstemp(prefix=f"uvd_cookies_{browser_name}_", suffix=".txt")
@@ -595,7 +623,27 @@ def fast_detect_content_type(url: str) -> Optional[str]:
     return None
 
 
+_META_CACHE_LOCK = threading.RLock()
 _url_info_cache: Dict[Any, Tuple[str, Dict]] = {}
+
+
+def _get_impersonate_opts(cookies_from_browser: Optional[str] = None) -> Dict[str, Any]:
+    """Return yt-dlp curl_cffi TLS impersonation options when available."""
+    try:
+        from yt_dlp.networking.impersonate import ImpersonateTarget, ImpersonateRequestHandler
+        try:
+            import yt_dlp.networking._curlcffi  # noqa: F401
+        except Exception:
+            pass
+        if ImpersonateRequestHandler.__subclasses__():
+            target_name = cookies_from_browser or 'chrome'
+            return {
+                'impersonate': ImpersonateTarget.from_str(target_name),
+                'extractor_args': {'generic': {'impersonate': [target_name]}},
+            }
+    except Exception:
+        pass
+    return {}
 
 
 def _make_cache_key(
@@ -636,24 +684,20 @@ def get_url_info(
     """
     Get URL information with caching to avoid duplicate yt-dlp calls.
     Returns (content_type, info_dict) for efficient reuse.
-
-    Args:
-        url (str): Video URL to analyze
-        cookie_opts (dict, optional):
-            Cookie options to pass to yt-dlp
-            (e.g. {'cookiefile': '...'} or
-            {'cookiesfrombrowser': ('chrome',)})
-        extra_opts (dict, optional):
-            Extra yt-dlp options (e.g. referer, http_headers, source_address)
-
-    Returns:
-        Tuple[str, Dict]: (content_type, info_dict)
-        where content_type is 'video', 'playlist', or 'channel'
     """
-
     cache_key = _make_cache_key(url, cookie_opts, extra_opts)
-    if cache_key in _url_info_cache:
-        return _url_info_cache[cache_key]
+    with _META_CACHE_LOCK:
+        if cache_key in _url_info_cache:
+            return _url_info_cache[cache_key]
+
+    def _heuristic_type() -> str:
+        parsed_url = urlparse(url)
+        query_params = parse_qs(parsed_url.query)
+        if '/@' in url or '/channel/' in url or '/c/' in url or '/user/' in url:
+            return 'channel'
+        if 'list' in query_params or '/playlist' in url or '/album/' in url or '/sets/' in url:
+            return 'playlist'
+        return 'video'
 
     try:
         ydl_opts = {
@@ -662,8 +706,11 @@ def get_url_info(
             'no_warnings': True,
             'skip_download': True,
             'playlist_items': '1',
+            'socket_timeout': 15,
+            'remote_components': ['ejs:github'],
             'logger': _QuietLogger(),
         }
+        ydl_opts.update(_get_impersonate_opts())
 
         if cookie_opts:
             ydl_opts.update(cookie_opts)
@@ -674,78 +721,25 @@ def get_url_info(
             video_info = ydl.extract_info(url, download=False)
 
             if video_info is None:
-                parsed_url = urlparse(url)
-                query_params = parse_qs(parsed_url.query)
-
-                if (
-                    '/@' in url or
-                    '/channel/' in url or
-                    '/c/' in url or
-                    '/user/' in url
-                ):
-                    result = 'channel', {}
-
-                elif (
-                    'list' in query_params or
-                    '/playlist' in url or
-                    '/album/' in url or
-                    '/sets/' in url
-                ):
-                    result = 'playlist', {}
-
-                else:
-                    result = 'video', {}
-
-                _url_info_cache[cache_key] = result
-                return result
+                return _heuristic_type(), {}
 
             content_type = video_info.get('_type', 'video')
 
             if content_type in ('playlist', 'multi_video'):
-                if (
-                    video_info.get('uploader_id') and (
-                        '/@' in url or
-                        '/channel/' in url or
-                        '/c/' in url or
-                        '/user/' in url
-                    )
-                ):
+                if video_info.get('uploader_id') and _heuristic_type() == 'channel':
                     result = 'channel', video_info
-
                 else:
                     result = 'playlist', video_info
-
             else:
                 result = content_type, video_info
 
-            _url_info_cache[cache_key] = result
+            with _META_CACHE_LOCK:
+                _url_info_cache[cache_key] = result
             return result
 
     except Exception:
-        parsed_url = urlparse(url)
-        query_params = parse_qs(parsed_url.query)
-
-        if (
-            '/@' in url or
-            '/channel/' in url or
-            '/c/' in url or
-            '/user/' in url
-        ):
-            result = 'channel', {}
-
-        elif (
-            'list' in query_params or
-            '/playlist' in url or
-            '/album/' in url or
-            '/sets/' in url
-        ):
-            result = 'playlist', {}
-
-        else:
-            result = 'video', {}
-
-        _url_info_cache[cache_key] = result
-        return result
+        # Do not cache failed lookups so transient timeouts/blocks can recover on retry
+        return _heuristic_type(), {}
 
 
 def get_content_type(
@@ -767,6 +761,119 @@ def get_content_type(
 
     content_type, _ = get_url_info(url, cookie_opts, extra_opts)
     return content_type
+
+
+def identify_url_metadata(
+    url: str,
+    cookie_opts: Optional[Dict] = None,
+    extra_opts: Optional[Dict] = None,
+) -> Dict[str, Any]:
+    """
+    Identify title, poster thumbnail, duration, uploader, and content type for
+    ANY URL — both native yt-dlp platforms (YouTube, Vimeo, TikTok) and
+    streaming portals / direct stream manifests where extract_flat returns empty.
+    """
+    if not url or not isinstance(url, str):
+        return {"success": False}
+
+    clean_url = url[0] if isinstance(url, tuple) else url.strip()
+    parsed = urlparse(clean_url)
+    domain = (parsed.netloc or "").split(":")[0].lower()
+
+    # 1. Direct stream manifest / media file identification
+    if _is_stream_manifest_url(clean_url) or any(
+        parsed.path.lower().endswith(ext) for ext in (".mp4", ".mkv", ".webm", ".m4v", ".mp3", ".m4a")
+    ):
+        fname = os.path.basename(parsed.path.rstrip("/")) or "Direct Media Stream"
+        stem = os.path.splitext(fname)[0].replace("_", " ").replace("-", " ").strip() or "Stream Media"
+        return {
+            "success": True,
+            "title": stem,
+            "thumbnail": None,
+            "duration": None,
+            "uploader": domain or "DIRECT STREAM",
+            "content_type": "stream",
+            "formats": [],
+        }
+
+    # 2. Fast Netout / Vidout TMDB identification
+    if any(k in domain for k in ("netout", "vidout", "watchout")):
+        try:
+            from stream_sniffer import _resolve_netout_stream
+            net_info = _resolve_netout_stream(clean_url)
+            if net_info and net_info.get("title"):
+                return {
+                    "success": True,
+                    "title": net_info["title"],
+                    "thumbnail": None,
+                    "duration": None,
+                    "uploader": domain.upper(),
+                    "content_type": "video",
+                    "formats": [],
+                    "stream_url": net_info.get("stream_url"),
+                }
+        except Exception:
+            pass
+
+    # 3. Try yt-dlp get_url_info (works for YouTube, Vimeo, playlists, channels, etc.)
+    content_type, info = get_url_info(clean_url, cookie_opts, extra_opts)
+    if isinstance(info, dict) and info.get("title"):
+        thumb = info.get("thumbnail")
+        if not thumb and isinstance(info.get("thumbnails"), list) and info["thumbnails"]:
+            thumb = info["thumbnails"][-1].get("url")
+        return {
+            "success": True,
+            "title": info.get("title"),
+            "thumbnail": thumb,
+            "duration": info.get("duration"),
+            "uploader": info.get("uploader") or info.get("channel") or info.get("extractor_key") or domain,
+            "content_type": content_type,
+            "formats": info.get("formats") or [],
+        }
+
+    # 4. Generic webpage fallback via curl_cffi HTML metadata (zero browser launch)
+    try:
+        from curl_cffi import requests as c_requests
+        import html as html_lib
+        hdrs = dict((extra_opts or {}).get("http_headers") or {})
+        if (extra_opts or {}).get("referer") and not any(k.lower() == "referer" for k in hdrs):
+            hdrs["Referer"] = extra_opts["referer"]
+        r = c_requests.get(clean_url, headers=hdrs, impersonate="chrome", timeout=8.0, allow_redirects=True)
+        if r.status_code == 200 and r.text:
+            raw_html = r.text
+            title = None
+            thumb = None
+            m_og_t = re.search(r'<meta[^>]+(?:property|name)=["\'](?:og:title|twitter:title)["\'][^>]+content=["\']([^"\']+)["\']', raw_html, re.I)
+            if m_og_t:
+                title = html_lib.unescape(m_og_t.group(1).strip())
+            if not title:
+                m_t = re.search(r'<title[^>]*>(.*?)</title>', raw_html, re.I | re.S)
+                if m_t:
+                    title = html_lib.unescape(m_t.group(1).strip())
+            if title:
+                try:
+                    from stream_sniffer import clean_page_title
+                    title = clean_page_title(title)
+                except Exception:
+                    pass
+            m_og_img = re.search(r'<meta[^>]+(?:property|name)=["\'](?:og:image|twitter:image)["\'][^>]+content=["\']([^"\']+)["\']', raw_html, re.I)
+            if m_og_img:
+                from urllib.parse import urljoin
+                thumb = urljoin(clean_url, html_lib.unescape(m_og_img.group(1).strip()))
+            if title and title.lower() not in ("just a moment", "just a moment...", "quick check", "attention required"):
+                return {
+                    "success": True,
+                    "title": title,
+                    "thumbnail": thumb,
+                    "duration": None,
+                    "uploader": domain or "WEB",
+                    "content_type": content_type or "video",
+                    "formats": [],
+                }
+    except Exception:
+        pass
+
+    return {"success": False}
 
 
 def count_archived_entries(url: str, ydl: YoutubeDL) -> int:
@@ -855,6 +962,21 @@ class FilenameLengthLimiter(PostProcessor):
 
         return len(base.encode('utf-8'))
 
+    def _effective_budget(self, info: Dict) -> int:
+        """Compute filename byte budget respecting both MAX_FILENAME_BYTES and Windows MAX_PATH."""
+        budget = MAX_FILENAME_BYTES - FILENAME_SUFFIX_RESERVE
+        if os.name == 'nt':
+            try:
+                planned = self._downloader.prepare_filename(info)
+                dir_len = len(os.path.abspath(os.path.dirname(planned)))
+                # Reserve space for path separator, extension, and .part-FragXXXX / .sub_muxing.mp4
+                win_budget = 250 - dir_len - 25
+                if win_budget > 24:
+                    budget = min(budget, win_budget)
+            except Exception:
+                pass
+        return max(24, budget)
+
     def run(self, info: Dict) -> Tuple[List[str], Dict]:
 
         original = info.get('title')
@@ -862,7 +984,7 @@ class FilenameLengthLimiter(PostProcessor):
         if not original:
             return [], info
 
-        budget = MAX_FILENAME_BYTES - FILENAME_SUFFIX_RESERVE
+        budget = self._effective_budget(info)
 
         # Sanitising a title can change its byte length, so converge
         # instead of trusting a single calculation.
@@ -1163,12 +1285,17 @@ def probe_available_video_qualities(
 
     if not info and sniffed and sniffed.get('stream_url'):
         stream_u = sniffed['stream_url']
-        sniff_headers = dict(custom_headers or {})
-        for k, v in (sniffed.get('headers') or {}).items():
-            if k.lower() in ('user-agent', 'origin', 'referer', 'accept') and k not in sniff_headers:
-                sniff_headers[k] = v
+        sniff_cookie_file = None
+        if not cookie_file and sniffed.get('cookies'):
+            sniff_cookie_file = _export_sniffer_cookies_to_file(sniffed['cookies'])
+        eff_cookie_file = cookie_file or sniff_cookie_file
+        sniff_headers = _merge_headers_ci(
+            sniffed.get('headers'),
+            custom_headers,
+            drop_cookie_header=bool(eff_cookie_file),
+        )
         from stream_sniffer import get_token_ip_version
-        ip_ver = get_token_ip_version(stream_u)
+        ip_ver = sniffed.get('ip_version') or get_token_ip_version(stream_u)
         stream_source_address = '0.0.0.0' if ip_ver == 4 else ('::' if ip_ver == 6 else None)
 
         ydl_opts_stream = {
@@ -1180,6 +1307,9 @@ def probe_available_video_qualities(
             'logger': _QuietLogger(),
             'hls_prefer_native': True,
         }
+        ydl_opts_stream.update(_get_impersonate_opts())
+        if eff_cookie_file:
+            ydl_opts_stream['cookiefile'] = eff_cookie_file
         if sniff_headers:
             ydl_opts_stream['http_headers'] = sniff_headers
         if sniffed.get('referer'):
@@ -1192,9 +1322,16 @@ def probe_available_video_qualities(
                 _attach_stream_query_forwarder(ydl_s, stream_u)
                 info = ydl_s.extract_info(stream_u, download=False)
                 if info:
-                    _full_info_cache[clean_url] = info
+                    with _META_CACHE_LOCK:
+                        _full_info_cache[clean_url] = info
         except Exception:
             info = None
+        finally:
+            if sniff_cookie_file and os.path.exists(sniff_cookie_file):
+                try:
+                    os.remove(sniff_cookie_file)
+                except OSError:
+                    pass
 
     if not info:
         try:
@@ -1207,6 +1344,7 @@ def probe_available_video_qualities(
                 'socket_timeout': timeout,
                 'logger': _QuietLogger(),
             }
+            ydl_opts.update(_get_impersonate_opts(cookies_from_browser))
             if cookie_file and os.path.isfile(cookie_file):
                 ydl_opts['cookiefile'] = cookie_file
             elif cookies_from_browser:
@@ -1219,15 +1357,17 @@ def probe_available_video_qualities(
             with YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(clean_url, download=False)
                 if info:
-                    _full_info_cache[clean_url] = info
+                    with _META_CACHE_LOCK:
+                        _full_info_cache[clean_url] = info
         except Exception as error:
             err_msg = str(error)
             # Sniff fallback for newly encountered streaming sites where extractor failed
-            if ("unsupported url" in err_msg.lower() or "extractor" in err_msg.lower() or "unable to extract" in err_msg.lower()) and is_sniffer_available():
+            if any(k in err_msg.lower() for k in ("unsupported url", "extractor", "unable to extract", "403", "cloudflare")) and is_sniffer_available():
                 safe_print(
                     f"\n🤖 Streaming portal detected ('{domain}').\n"
                     f"   Launching browser to intercept video stream (.m3u8/.mpd)..."
                 )
+                sniff_cookie_file = None
                 try:
                     from stream_sniffer import sniff_stream, get_token_ip_version
                     sniffed = sniff_stream(clean_url, timeout=35.0)
@@ -1235,13 +1375,18 @@ def probe_available_video_qualities(
                         with _STREAM_CACHE_LOCK:
                             _STREAM_CACHE[clean_url] = sniffed
                         if domain:
-                            _known_sniff_domains.add(domain)
+                            with _META_CACHE_LOCK:
+                                _known_sniff_domains.add(domain)
                         stream_u = sniffed['stream_url']
-                        sniff_headers = dict(custom_headers or {})
-                        for k, v in (sniffed.get('headers') or {}).items():
-                            if k.lower() in ('user-agent', 'origin', 'referer', 'accept') and k not in sniff_headers:
-                                sniff_headers[k] = v
-                        ip_ver = get_token_ip_version(stream_u)
+                        if not cookie_file and sniffed.get('cookies'):
+                            sniff_cookie_file = _export_sniffer_cookies_to_file(sniffed['cookies'])
+                        eff_cookie_file = cookie_file or sniff_cookie_file
+                        sniff_headers = _merge_headers_ci(
+                            sniffed.get('headers'),
+                            custom_headers,
+                            drop_cookie_header=bool(eff_cookie_file),
+                        )
+                        ip_ver = sniffed.get('ip_version') or get_token_ip_version(stream_u)
                         stream_source_address = '0.0.0.0' if ip_ver == 4 else ('::' if ip_ver == 6 else None)
                         ydl_opts_stream = {
                             'quiet': True,
@@ -1251,6 +1396,9 @@ def probe_available_video_qualities(
                             'logger': _QuietLogger(),
                             'hls_prefer_native': True,
                         }
+                        ydl_opts_stream.update(_get_impersonate_opts())
+                        if eff_cookie_file:
+                            ydl_opts_stream['cookiefile'] = eff_cookie_file
                         if sniff_headers:
                             ydl_opts_stream['http_headers'] = sniff_headers
                         if sniffed.get('referer'):
@@ -1262,9 +1410,16 @@ def probe_available_video_qualities(
                             _attach_stream_query_forwarder(ydl_s, stream_u)
                             info = ydl_s.extract_info(stream_u, download=False)
                             if info:
-                                _full_info_cache[clean_url] = info
+                                with _META_CACHE_LOCK:
+                                    _full_info_cache[clean_url] = info
                 except Exception as se:
                     safe_print(f"⚠️ Stream sniffing failed: {se}")
+                finally:
+                    if sniff_cookie_file and os.path.exists(sniff_cookie_file):
+                        try:
+                            os.remove(sniff_cookie_file)
+                        except OSError:
+                            pass
 
     if not info:
         return []
@@ -1434,18 +1589,104 @@ def select_quality_from_choice(
     return available_qualities[0], 'unrecognised'
 
 
+def _merge_headers_ci(
+    captured_headers: Optional[Dict[str, str]],
+    custom_headers: Optional[Dict[str, str]] = None,
+    drop_cookie_header: bool = False,
+) -> Dict[str, str]:
+    """
+    Merge captured stream headers with user/custom headers case-insensitively.
+    Preserves auth/session/origin/referer/user-agent headers while stripping hop-by-hop headers.
+    """
+    hop_by_hop = {
+        'host', 'content-length', 'connection', 'keep-alive',
+        'proxy-authenticate', 'proxy-authorization', 'te', 'trailers',
+        'transfer-encoding', 'upgrade', 'accept-encoding',
+    }
+    if drop_cookie_header:
+        hop_by_hop.add('cookie')
+
+    merged: Dict[str, str] = {}
+    seen_lower: set = set()
+
+    if custom_headers:
+        for k, v in custom_headers.items():
+            kl = k.lower()
+            if kl in hop_by_hop or not v:
+                continue
+            merged[k] = v
+            seen_lower.add(kl)
+
+    if captured_headers:
+        for k, v in captured_headers.items():
+            kl = k.lower()
+            if kl in hop_by_hop or kl in seen_lower or not v:
+                continue
+            merged[k] = v
+            seen_lower.add(kl)
+
+    return merged
+
+
+def _export_sniffer_cookies_to_file(cookies: Optional[List[Dict[str, Any]]]) -> Optional[str]:
+    """Persist Playwright context cookies to a temporary Netscape-format cookiejar for yt-dlp."""
+    if not cookies:
+        return None
+    try:
+        import tempfile
+        from http.cookiejar import Cookie, MozillaCookieJar
+
+        fd, path = tempfile.mkstemp(prefix="uvd_sniff_cookies_", suffix=".txt")
+        os.close(fd)
+        mjar = MozillaCookieJar(path)
+        for ck in cookies:
+            name = ck.get('name')
+            value = ck.get('value')
+            domain = ck.get('domain')
+            if not name or value is None or not domain:
+                continue
+            expires = ck.get('expires')
+            exp_int = int(expires) if isinstance(expires, (int, float)) and expires > 0 else None
+            c = Cookie(
+                version=0,
+                name=name,
+                value=str(value),
+                port=None,
+                port_specified=False,
+                domain=domain,
+                domain_specified=domain.startswith('.'),
+                domain_initial_dot=domain.startswith('.'),
+                path=ck.get('path') or '/',
+                path_specified=True,
+                secure=bool(ck.get('secure', False)),
+                expires=exp_int,
+                discard=exp_int is None,
+                comment=None,
+                comment_url=None,
+                rest={'HttpOnly': None} if ck.get('httpOnly') else {},
+            )
+            mjar.set_cookie(c)
+        mjar.save(ignore_discard=True, ignore_expires=True)
+        return path
+    except Exception:
+        return None
+
+
 def _attach_stream_query_forwarder(ydl: Any, master_url: Optional[str]) -> None:
     """
-    Forward master stream query parameters (e.g. ?token=...) onto same-host
-    variant playlist and segment requests that omit query strings.
+    Forward master stream query parameters (e.g. ?token=...) onto same-host or
+    same-CDN-parent variant playlist and segment requests that omit query strings.
     """
     if not master_url or not ydl:
         return
     parsed_master = urlparse(master_url)
-    master_host = parsed_master.netloc
+    master_host = parsed_master.netloc.split(':')[0].lower()
     master_query = parsed_master.query
     if not master_host or not master_query:
         return
+    master_parts = master_host.split('.')
+    master_cdn_parent = '.'.join(master_parts[-3:]) if len(master_parts) >= 3 else None
+
     orig_urlopen = getattr(ydl, 'urlopen', None)
     if not callable(orig_urlopen) or not (isinstance(YoutubeDL, type) and isinstance(ydl, YoutubeDL)):
         return
@@ -1453,7 +1694,12 @@ def _attach_stream_query_forwarder(ydl: Any, master_url: Optional[str]) -> None:
     def _token_urlopen(req):
         req_url = req.url if hasattr(req, 'url') else str(req)
         p = urlparse(req_url)
-        if p.netloc == master_host and not p.query:
+        req_host = p.netloc.split(':')[0].lower()
+        same_site = (
+            req_host == master_host
+            or (master_cdn_parent and (req_host == master_cdn_parent or req_host.endswith('.' + master_cdn_parent)))
+        )
+        if same_site and not p.query:
             new_url = f"{req_url}?{master_query}"
             if hasattr(req, 'url'):
                 req.url = new_url
@@ -1467,20 +1713,28 @@ def _attach_stream_query_forwarder(ydl: Any, master_url: Optional[str]) -> None:
 def _build_sniffed_ydl_opts(
     sniffed: Dict[str, Any],
     base_opts: Optional[Dict[str, Any]] = None,
-    custom_headers: Optional[Dict[str, str]] = None
+    custom_headers: Optional[Dict[str, str]] = None,
+    cookie_file: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Build yt-dlp options with captured stream headers, referer, and IPv4/IPv6 binding."""
+    """Build yt-dlp options with captured stream headers, cookies, impersonation, and IPv4/IPv6 binding."""
     opts = dict(base_opts or {})
     stream_u = sniffed.get('stream_url') or sniffed.get('url') or ''
-    sniff_headers = dict(custom_headers or {})
-    for k, v in (sniffed.get('headers') or {}).items():
-        if k.lower() in ('user-agent', 'origin', 'referer', 'accept') and k not in sniff_headers:
-            sniff_headers[k] = v
+    has_cookie_file = bool(cookie_file or opts.get('cookiefile'))
+    sniff_headers = _merge_headers_ci(
+        sniffed.get('headers'),
+        custom_headers,
+        drop_cookie_header=has_cookie_file,
+    )
     if sniff_headers:
         opts['http_headers'] = sniff_headers
-    if sniffed.get('referer'):
+    if sniffed.get('referer') and 'referer' not in opts:
         opts['referer'] = sniffed['referer']
+    if cookie_file and 'cookiefile' not in opts:
+        opts['cookiefile'] = cookie_file
     opts['hls_prefer_native'] = True
+    # Apply curl_cffi TLS impersonation if not already set (prevents Cloudflare TLS fingerprint blocks on segments)
+    if 'impersonate' not in opts:
+        opts.update(_get_impersonate_opts())
     try:
         from stream_sniffer import get_token_ip_version
         ip_ver = sniffed.get('ip_version') or get_token_ip_version(stream_u)
@@ -1505,36 +1759,52 @@ def _extract_format_entries(info: Optional[Dict[str, Any]]) -> List[Dict[str, An
             'resolution': f.get('resolution') or (f"{f.get('width')}x{f.get('height')}" if f.get('height') else None),
             'height': f.get('height'),
             'fps': f.get('fps'),
+            'vcodec': f.get('vcodec'),
+            'acodec': f.get('acodec'),
             'note': f.get('format_note'),
             'filesize': f.get('filesize') or f.get('filesize_approx')
         })
     return formats_out
 
 
-def get_available_formats(url: str) -> List[Dict[str, Any]]:
+def get_available_formats(
+    url: str,
+    cookie_file: Optional[str] = None,
+    cookies_from_browser: Optional[str] = None,
+    referer: Optional[str] = None,
+    custom_headers: Optional[Dict[str, str]] = None,
+) -> List[Dict[str, Any]]:
     """
     List available formats for debugging and API inspection purposes.
-
-    Args:
-        url (str): Video URL to check formats for
-
-    Returns:
-        List[Dict[str, Any]]: Formats list with id, ext, resolution, note, etc.
     """
     clean_url = url[0] if isinstance(url, tuple) else url
     domain = (urlparse(clean_url).netloc or '').split(':')[0].lower()
 
-    ydl_opts = {
-        'listformats': True,
-        'quiet': False
+    ydl_opts: Dict[str, Any] = {
+        'quiet': True,
+        'no_warnings': True,
+        'skip_download': True,
+        'logger': _QuietLogger(),
     }
+    ydl_opts.update(_get_impersonate_opts(cookies_from_browser))
+    if cookie_file and os.path.isfile(cookie_file):
+        ydl_opts['cookiefile'] = cookie_file
+    elif cookies_from_browser:
+        ydl_opts['cookiesfrombrowser'] = (cookies_from_browser,)
+    if referer:
+        ydl_opts['referer'] = referer
+    if custom_headers:
+        ydl_opts['http_headers'] = custom_headers
 
-    info = _full_info_cache.get(clean_url)
-    if info:
+    with _META_CACHE_LOCK:
+        info = _full_info_cache.get(clean_url)
+    if info and not custom_headers and not cookie_file:
         return _extract_format_entries(info)
 
+    with _META_CACHE_LOCK:
+        known_dom = domain in _known_sniff_domains
     is_streaming_portal = (
-        domain in _known_sniff_domains or
+        known_dom or
         any(k in domain for k in ('flixhub', 'flixhq', '2kmovie', 'aniwatch', 'hianime', 'cineb', 'sflix', 'solarmovie', 'fmovies', 'bflix', 'netout', 'vidout', 'watchout'))
     )
 
@@ -1548,18 +1818,35 @@ def get_available_formats(url: str) -> List[Dict[str, Any]]:
                 with _STREAM_CACHE_LOCK:
                     _STREAM_CACHE[clean_url] = sniffed
                 if domain:
-                    _known_sniff_domains.add(domain)
+                    with _META_CACHE_LOCK:
+                        _known_sniff_domains.add(domain)
         stream_u = (sniffed.get('stream_url') or sniffed.get('url')) if sniffed else None
         if not stream_u:
             return None
         print(f"✨ Intercepted stream: {stream_u}")
-        stream_opts = _build_sniffed_ydl_opts(sniffed, ydl_opts)
-        with YoutubeDL(stream_opts) as ydl:
-            _attach_stream_query_forwarder(ydl, stream_u)
-            stream_info = ydl.extract_info(stream_u, download=False)
-            if stream_info:
-                _full_info_cache[clean_url] = stream_info
-                return _extract_format_entries(stream_info)
+        sniff_cookie_file = None
+        if not cookie_file and sniffed.get('cookies'):
+            sniff_cookie_file = _export_sniffer_cookies_to_file(sniffed['cookies'])
+        try:
+            stream_opts = _build_sniffed_ydl_opts(
+                sniffed,
+                ydl_opts,
+                custom_headers=custom_headers,
+                cookie_file=cookie_file or sniff_cookie_file,
+            )
+            with YoutubeDL(stream_opts) as ydl:
+                _attach_stream_query_forwarder(ydl, stream_u)
+                stream_info = ydl.extract_info(stream_u, download=False)
+                if stream_info:
+                    with _META_CACHE_LOCK:
+                        _full_info_cache[clean_url] = stream_info
+                    return _extract_format_entries(stream_info)
+        finally:
+            if sniff_cookie_file and os.path.exists(sniff_cookie_file):
+                try:
+                    os.remove(sniff_cookie_file)
+                except OSError:
+                    pass
         return []
 
     if is_streaming_portal and is_sniffer_available():
@@ -1575,12 +1862,15 @@ def get_available_formats(url: str) -> List[Dict[str, Any]]:
         with YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(clean_url, download=False)
             if info:
-                _full_info_cache[clean_url] = info
+                with _META_CACHE_LOCK:
+                    _full_info_cache[clean_url] = info
         return _extract_format_entries(info)
 
     except Exception as error:
         err_msg = str(error)
-        if not is_streaming_portal and ("unsupported url" in err_msg.lower() or "extractor" in err_msg.lower()) and is_sniffer_available():
+        if not is_streaming_portal and any(
+            k in err_msg.lower() for k in ("unsupported url", "extractor", "403", "cloudflare")
+        ) and is_sniffer_available():
             print("🤖 Streaming portal detected. Launching browser to intercept video stream (.m3u8/.mpd)...")
             try:
                 sniffed_formats = _sniff_and_extract()
@@ -1735,9 +2025,18 @@ def embed_soft_subtitles(
                     with open(sub_url, 'rb') as lf:
                         data = lf.read()
                 else:
-                    req = urllib.request.Request(sub_url, headers=sub_headers)
-                    with urllib.request.urlopen(req, timeout=15) as resp:
-                        data = resp.read()
+                    data = b""
+                    try:
+                        from curl_cffi import requests as c_requests
+                        r_sub = c_requests.get(sub_url, headers=sub_headers, impersonate="chrome", timeout=15)
+                        if r_sub.status_code == 200:
+                            data = r_sub.content
+                    except Exception:
+                        data = b""
+                    if not data:
+                        req = urllib.request.Request(sub_url, headers=sub_headers)
+                        with urllib.request.urlopen(req, timeout=15) as resp:
+                            data = resp.read()
 
                 if len(data) > 30 and (b'WEBVTT' in data or b'-->' in data or b'[Script Info]' in data):
                     with open(sub_path, 'wb') as sf:
@@ -1807,7 +2106,7 @@ class StreamPrefetcher:
     Background worker that pre-sniffs upcoming episode media streams (.m3u8)
     and English subtitles ahead of time, eliminating inter-episode sniffer latency (Plan B).
     """
-    def __init__(self, items: List[Any], max_workers: int = 1, buffer_size: int = 2):
+    def __init__(self, items: List[Any], max_workers: int = 1, buffer_size: int = 2, browser_mode: str = "auto"):
         self.urls: List[str] = []
         for it in items:
             u = it[0] if isinstance(it, tuple) else it
@@ -1815,6 +2114,7 @@ class StreamPrefetcher:
                 self.urls.append(u)
         self.max_workers = max_workers
         self.buffer_size = buffer_size
+        self.browser_mode = browser_mode
         self.stop_event = threading.Event()
         self.thread: Optional[threading.Thread] = None
 
@@ -1871,7 +2171,10 @@ class StreamPrefetcher:
                 break
 
             try:
-                sniff_res = sniff_stream(target_url, timeout=35)
+                if self.browser_mode != "auto":
+                    sniff_res = sniff_stream(target_url, timeout=35, browser_mode=self.browser_mode)
+                else:
+                    sniff_res = sniff_stream(target_url, timeout=35)
                 if sniff_res and sniff_res.get('stream_url'):
                     with _STREAM_CACHE_LOCK:
                         _STREAM_CACHE[target_url] = sniff_res
@@ -1900,34 +2203,80 @@ def _execute_stream_sniff(
     max_workers: int = 1,
     embed_subtitles: bool = True,
     progress_callback: Optional[Any] = None,
-    cancel_event: Optional[threading.Event] = None
+    cancel_event: Optional[threading.Event] = None,
+    force_resniff: bool = False,
+    browser_mode: str = "auto",
 ) -> Optional[dict]:
     """Helper to sniff streaming webpage and delegate to high-speed stream downloader."""
     if not is_sniffer_available():
+        return None
+    if cancel_event and cancel_event.is_set():
         return None
     if progress_callback:
         try:
             progress_callback({'status': 'sniffing', 'url': url, 'thread_id': thread_id})
         except Exception:
             pass
+    sniff_cookie_file = None
     try:
         sniff_result = None
-        with _STREAM_CACHE_LOCK:
-            if url in _STREAM_CACHE:
-                sniff_result = _STREAM_CACHE.pop(url, None)
-                _STREAM_CACHE_COND.notify_all()
-            elif _ACTIVE_PREFETCH_URL == url:
-                _STREAM_CACHE_COND.wait(timeout=30.0)
-                sniff_result = _STREAM_CACHE.pop(url, None)
-                _STREAM_CACHE_COND.notify_all()
+        if force_resniff:
+            with _STREAM_CACHE_LOCK:
+                _STREAM_CACHE.pop(url, None)
+        else:
+            with _STREAM_CACHE_LOCK:
+                if url in _STREAM_CACHE:
+                    sniff_result = _STREAM_CACHE.pop(url, None)
+                    _STREAM_CACHE_COND.notify_all()
+                elif _ACTIVE_PREFETCH_URL == url:
+                    _STREAM_CACHE_COND.wait(timeout=30.0)
+                    sniff_result = _STREAM_CACHE.pop(url, None)
+                    _STREAM_CACHE_COND.notify_all()
+
+        if cancel_event and cancel_event.is_set():
+            return None
 
         if sniff_result and sniff_result.get('stream_url'):
             safe_print(f"⚡ [Thread {thread_id}] Instant stream resolved from background prefetcher (0s wait)!\n")
         else:
-            sniff_result = sniff_stream(url)
-            if not (sniff_result and sniff_result.get('stream_url')):
-                time.sleep(1.5)
-                sniff_result = sniff_stream(url, timeout=45)
+            sniff_kwargs: Dict[str, Any] = {}
+            if cancel_event is not None:
+                sniff_kwargs["cancel_event"] = cancel_event
+            if browser_mode and browser_mode != "auto":
+                sniff_kwargs["browser_mode"] = browser_mode
+            if custom_headers:
+                sniff_kwargs["custom_headers"] = custom_headers
+            if cookie_file:
+                sniff_kwargs["cookie_file"] = cookie_file
+            if referer:
+                sniff_kwargs["referer"] = referer
+            try:
+                sniff_result = sniff_stream(url, **sniff_kwargs)
+            except TypeError:
+                sniff_result = sniff_stream(url)
+            if not (sniff_result and sniff_result.get('stream_url')) and not (cancel_event and cancel_event.is_set()):
+                if sniff_result and sniff_result.get('cloudflare_challenge'):
+                    safe_print(
+                        f"🛡️  [Thread {thread_id}] Cloudflare human verification challenge detected on '{url}'.\n"
+                        f"   Open the URL in your normal browser, solve the check, then paste cURL or select Cookies from Browser."
+                    )
+                    return {
+                        'url': url,
+                        'success': False,
+                        'count': 0,
+                        'cloudflare_challenge': True,
+                        'message': (
+                            f"❌ [Thread {thread_id}] Blocked by Cloudflare human verification on '{url}'.\n"
+                            f"💡 Open the video in your browser, play it, then use DevTools -> Copy as cURL (or Cookies from Browser)."
+                        )
+                    }
+                if (browser_mode or "auto").lower() != "http_only":
+                    time.sleep(1.5)
+                    if not (cancel_event and cancel_event.is_set()):
+                        try:
+                            sniff_result = sniff_stream(url, timeout=45, **sniff_kwargs)
+                        except TypeError:
+                            sniff_result = sniff_stream(url, timeout=45)
 
         if sniff_result and sniff_result.get('stream_url'):
             sniffed_stream_url = sniff_result['stream_url']
@@ -1939,17 +2288,21 @@ def _execute_stream_sniff(
                     ep_pattern = detect_episode_pattern(url)
                     if ep_pattern and ep_pattern.current_episode is not None:
                         ep_num = ep_pattern.current_episode
-                        if sniffed_title and not re.search(r'\b(?:ep|episode|e)\s*[-_.]?\s*\d+\b', sniffed_title, re.I):
+                        if sniffed_title and not re.search(r'\b(?:ep|episode|e|s\d+e)\s*[-_.]?\s*\d+\b', sniffed_title, re.I):
                             sniffed_title = f"{sniffed_title} - Episode {ep_num}"
                         elif not sniffed_title:
                             sniffed_title = f"{ep_pattern.series_title} - Episode {ep_num}"
                 except Exception:
                     pass
             sniffed_referer = referer or sniff_result.get('referer')
-            merged_headers = dict(custom_headers or {})
-            for k, v in (sniff_result.get('headers') or {}).items():
-                if k.lower() in ('user-agent', 'origin', 'referer') and k not in merged_headers:
-                    merged_headers[k] = v
+            if not cookie_file and sniff_result.get('cookies'):
+                sniff_cookie_file = _export_sniffer_cookies_to_file(sniff_result['cookies'])
+            eff_cookie_file = cookie_file or sniff_cookie_file
+            merged_headers = _merge_headers_ci(
+                sniff_result.get('headers'),
+                custom_headers,
+                drop_cookie_header=bool(eff_cookie_file),
+            )
 
             ip_ver = sniff_result.get('ip_version')
             target_source_address = '0.0.0.0' if ip_ver == 4 else ('::' if ip_ver == 6 else source_address)
@@ -1957,7 +2310,8 @@ def _execute_stream_sniff(
             # Record domain as a known streaming domain requiring sniffer
             domain = (urlparse(url).netloc or '').split(':')[0].lower()
             if domain:
-                _known_sniff_domains.add(domain)
+                with _META_CACHE_LOCK:
+                    _known_sniff_domains.add(domain)
 
             safe_print(
                 f"🎯 [Thread {thread_id}] Video stream detected!\n"
@@ -1992,7 +2346,7 @@ def _execute_stream_sniff(
                 thread_id=thread_id,
                 audio_only=audio_only,
                 max_resolution=max_resolution,
-                cookie_file=cookie_file,
+                cookie_file=eff_cookie_file,
                 cookies_from_browser=cookies_from_browser,
                 referer=sniffed_referer,
                 custom_headers=merged_headers,
@@ -2003,7 +2357,10 @@ def _execute_stream_sniff(
                 embed_subtitles=embed_subtitles,
                 progress_callback=progress_callback,
                 external_subtitles=sniffed_subtitles,
-                cancel_event=cancel_event
+                cancel_event=cancel_event,
+                _origin_page_url=url,
+                _resniff_attempted=force_resniff,
+                browser_mode=browser_mode,
             )
         else:
             safe_print(f"⚠️  [Thread {thread_id}] Universal Sniffer could not find an active stream on this page.")
@@ -2011,6 +2368,12 @@ def _execute_stream_sniff(
     except Exception as sniffer_err:
         safe_print(f"⚠️  [Thread {thread_id}] Sniffer encountered an issue: {sniffer_err}")
         return None
+    finally:
+        if sniff_cookie_file and os.path.exists(sniff_cookie_file):
+            try:
+                os.remove(sniff_cookie_file)
+            except OSError:
+                pass
 
 
 def _is_stream_manifest_url(url: str) -> bool:
@@ -2044,7 +2407,13 @@ def download_single_video(
     embed_subtitles: bool = True,
     progress_callback: Optional[Any] = None,
     external_subtitles: Optional[List[Dict[str, Any]]] = None,
-    cancel_event: Optional[threading.Event] = None
+    cancel_event: Optional[threading.Event] = None,
+    _origin_page_url: Optional[str] = None,
+    _resniff_attempted: bool = False,
+    browser_mode: str = "auto",
+    _hls_ffmpeg_fallback: bool = False,
+    _subtitle_fallback_attempted: bool = False,
+    _mkv_fallback_attempted: bool = False,
 ) -> dict:
     """
     Download a single video, playlist, or channel from YouTube or any supported site.
@@ -2079,12 +2448,23 @@ def download_single_video(
         dict: Result status
     """
 
+    if cancel_event and cancel_event.is_set():
+        return {
+            'url': url,
+            'success': False,
+            'count': 0,
+            'cancelled': True,
+            'message': f"🛑 [Thread {thread_id}] Cancelled by user."
+        }
+
     output_path = sanitize_path(output_path)
     os.makedirs(output_path, exist_ok=True)
 
     domain = (urlparse(url).netloc or '').split(':')[0].lower()
     _pre_sniff_attempted = False
-    if not _auto_sniffed and domain in _known_sniff_domains and is_sniffer_available():
+    with _META_CACHE_LOCK:
+        is_known_sniff = domain in _known_sniff_domains
+    if not _auto_sniffed and is_known_sniff and is_sniffer_available():
         _pre_sniff_attempted = True
         safe_print(
             f"\n🔍 [Thread {thread_id}] Streaming site detected ('{domain}').\n"
@@ -2105,7 +2485,8 @@ def download_single_video(
             max_workers=max_workers,
             embed_subtitles=embed_subtitles,
             progress_callback=progress_callback,
-            cancel_event=cancel_event
+            cancel_event=cancel_event,
+            browser_mode=browser_mode,
         )
         if sniffed_res is not None:
             return sniffed_res
@@ -2127,11 +2508,14 @@ def download_single_video(
         # Note: h264 (avc1) maxes at 1080p on YouTube;
         # VP9/AV1 are used for 1440p/4K
         if max_resolution:
-            # User specified a max resolution
+            # User specified a max resolution; include /bestvideo+bestaudio/best fallback
+            # so streams without height metadata (e.g. HLS variants) do not fail with
+            # 'Requested format is not available'.
             format_selector = (
                 f'bestvideo[height<={max_resolution}]'
                 f'+bestaudio/'
-                f'best[height<={max_resolution}]'
+                f'best[height<={max_resolution}]/'
+                f'bestvideo+bestaudio/best'
             )
         else:
             # No limit, get best available quality
@@ -2185,7 +2569,13 @@ def download_single_video(
         ext = 'mp3' if audio_only else 'mp4'
         dest_file = os.path.join(output_path, f"{safe_title}.{ext}")
         part_file = os.path.join(output_path, f"{safe_title}.{ext}.part")
-        if os.path.isfile(dest_file) and os.path.getsize(dest_file) > 1024 * 200 and not os.path.exists(part_file):
+        ytdl_file = os.path.join(output_path, f"{safe_title}.{ext}.ytdl")
+        if (
+            os.path.isfile(dest_file)
+            and os.path.getsize(dest_file) > 1024 * 1024
+            and not os.path.exists(part_file)
+            and not os.path.exists(ytdl_file)
+        ):
             if embed_subtitles and not audio_only and external_subtitles:
                 try:
                     embed_soft_subtitles(dest_file, external_subtitles, custom_headers, thread_id)
@@ -2224,32 +2614,25 @@ def download_single_video(
         'clean_infojson': True,
 
         'socket_timeout': 30,
-        'retries': 30 if is_generic_stream else MAX_RETRIES,
-        'fragment_retries': 50 if is_generic_stream else 10,
-        'skip_unavailable_fragments': True,
-        'retry_sleep': {
-            'http': 'exp=1.5:20',
-            'fragment': 'exp=1.5:20',
-            'file_access': 'linear=1:5'
-        },
+        'retries': 15 if is_generic_stream else MAX_RETRIES,
+        'fragment_retries': 15 if is_generic_stream else 10,
+        'skip_unavailable_fragments': False,
         'retry_sleep_functions': {
-            'http': lambda n: min(2.0 * (1.5 ** n), 30.0),
-            'fragment': lambda n: min(2.0 * (1.5 ** n), 30.0),
+            'http': lambda n: min(1.5 * (1.5 ** n), 20.0),
+            'fragment': lambda n: min(1.5 * (1.5 ** n), 20.0),
             'file_access': lambda n: min(1.0 + n, 5.0)
         },
 
         # Resume interrupted downloads
         'continuedl': True,
 
-        # Download multiple HLS/DASH fragments concurrently (Plan A: 3x parallel streams for generic CDNs while preventing rate-limits)
+        # Download multiple HLS/DASH fragments concurrently while avoiding CDN rate-limit storms
         'concurrent_fragment_downloads': (
             (3 if max_workers <= 2 else 2)
             if is_generic_stream
             else (max(4, min(DEFAULT_CONCURRENT_FRAGMENTS, 24 // max_workers)) if max_workers > 1 else DEFAULT_CONCURRENT_FRAGMENTS)
         ),
         'buffersize': 1024 * 1024,
-        'http_chunk_size': 10485760,
-        'hls_use_mpegts': True,
 
         # Keep .part files for resumable downloads
         'part': True,
@@ -2264,6 +2647,8 @@ def download_single_video(
         # low-quality streams.
         'remote_components': ['ejs:github'],
     }
+    if not is_generic_stream:
+        downloader_options['http_chunk_size'] = 10485760
 
     if cookie_file:
         downloader_options['cookiefile'] = cookie_file
@@ -2282,27 +2667,18 @@ def download_single_video(
     if source_address:
         downloader_options['source_address'] = source_address
 
-    downloader_options['hls_prefer_native'] = True
+    downloader_options['hls_prefer_native'] = not _hls_ffmpeg_fallback
 
-    if not is_generic_stream:
-        try:
-            from yt_dlp.networking.impersonate import ImpersonateTarget, ImpersonateRequestHandler
-            if ImpersonateRequestHandler.__subclasses__():
-                target_name = cookies_from_browser or 'chrome'
-                downloader_options['impersonate'] = ImpersonateTarget.from_str(target_name)
-                downloader_options['extractor_args'] = {
-                    'generic': {
-                        'impersonate': [target_name]
-                    }
-                }
-        except Exception:
-            pass
+    # Apply curl_cffi TLS impersonation for ALL streams (including sniffed HLS/DASH) to prevent Cloudflare TLS blocks
+    downloader_options.update(_get_impersonate_opts(cookies_from_browser))
 
     if not audio_only:
-        downloader_options['merge_output_format'] = 'mp4'
+        downloader_options['merge_output_format'] = 'mkv' if _mkv_fallback_attempted else 'mp4'
         if embed_subtitles:
             downloader_options['writesubtitles'] = True
-            downloader_options['writeautomaticsub'] = True
+            if not is_generic_stream:
+                downloader_options['writeautomaticsub'] = True
+            downloader_options['subtitlesformat'] = 'srt/vtt/best'
             downloader_options['subtitleslangs'] = ['en', 'en-US', 'en-GB', 'en-orig', 'eng']
             postprocessors.append({
                 'key': 'FFmpegEmbedSubtitle',
@@ -2587,12 +2963,17 @@ def download_single_video(
                     if not frag_stats and isinstance(title, str):
                         frag_stats = _STREAM_FRAGMENT_TRACKER.get_stats(title)
 
+                    if target_file:
+                        _STREAM_FRAGMENT_TRACKER.clear_stream(target_file)
+
+                    has_skipped_frags = False
                     if isinstance(frag_stats, dict):
                         tot = frag_stats.get('total')
                         rec = frag_stats.get('received')
                         skp = frag_stats.get('skipped') or []
                         if isinstance(tot, int) and tot > 0:
                             if skp:
+                                has_skipped_frags = True
                                 safe_print(
                                     f"  {C_AMBER}⚠️  [Thread {thread_id}] Fragment verification: {rec}/{tot} received "
                                     f"({len(skp)} missing/skipped: {sorted(list(skp))[:10]}{'...' if len(skp) > 10 else ''}){C_RESET}"
@@ -2610,6 +2991,51 @@ def download_single_video(
                             final_filesize = os.path.getsize(target_file)
                         except OSError:
                             pass
+
+                    if has_skipped_frags:
+                        if is_generic_stream and not _hls_ffmpeg_fallback:
+                            safe_print(
+                                f"  {C_AMBER}🔄 [Thread {thread_id}] Native HLS missed fragments; retrying with FFmpeg HLS demuxer...{C_RESET}"
+                            )
+                            return download_single_video(
+                                url=url,
+                                output_path=output_path,
+                                thread_id=thread_id,
+                                audio_only=audio_only,
+                                max_resolution=max_resolution,
+                                cookie_file=cookie_file,
+                                cookies_from_browser=cookies_from_browser,
+                                referer=referer,
+                                custom_headers=custom_headers,
+                                custom_title=custom_title,
+                                _auto_sniffed=_auto_sniffed,
+                                source_address=source_address,
+                                max_workers=max_workers,
+                                embed_subtitles=embed_subtitles,
+                                progress_callback=progress_callback,
+                                external_subtitles=external_subtitles,
+                                cancel_event=cancel_event,
+                                _origin_page_url=_origin_page_url,
+                                _resniff_attempted=_resniff_attempted,
+                                browser_mode=browser_mode,
+                                _hls_ffmpeg_fallback=True,
+                                _subtitle_fallback_attempted=_subtitle_fallback_attempted,
+                                _mkv_fallback_attempted=_mkv_fallback_attempted,
+                            )
+                        return {
+                            'url': url,
+                            'success': False,
+                            'partial': True,
+                            'count': 0,
+                            'title': title,
+                            'filesize': final_filesize,
+                            'fragments': frag_stats,
+                            'message': (
+                                f"⚠️  [Thread {thread_id}] Incomplete stream for '{title}': "
+                                f"{frag_stats.get('received', 0)}/{frag_stats.get('total', 0)} fragments received "
+                                f"({len(frag_stats.get('skipped', []))} missing)."
+                            )
+                        }
 
                     return {
                         'url': url,
@@ -2640,6 +3066,74 @@ def download_single_video(
                     'message': f"🛑 [Thread {thread_id}] Cancelled by user."
                 }
 
+            # Subtitle download / embedding errors (e.g. YouTube 429 on subtitles or VTT mux error)
+            # must never lose the video download itself.
+            if embed_subtitles and not _subtitle_fallback_attempted and any(
+                needle in err_str.lower()
+                for needle in ("subtitles", "ffmpegembedsubtitle", "unable to download video subtitles")
+            ):
+                safe_print(
+                    f"\n⚠️  [Thread {thread_id}] Subtitle fetch/mux failed ({err_str[:120]}).\n"
+                    f"🔄 Retrying download without subtitle embedding so the video succeeds..."
+                )
+                return download_single_video(
+                    url=url,
+                    output_path=output_path,
+                    thread_id=thread_id,
+                    audio_only=audio_only,
+                    max_resolution=max_resolution,
+                    cookie_file=cookie_file,
+                    cookies_from_browser=cookies_from_browser,
+                    referer=referer,
+                    custom_headers=custom_headers,
+                    custom_title=custom_title,
+                    _auto_sniffed=_auto_sniffed,
+                    source_address=source_address,
+                    max_workers=max_workers,
+                    embed_subtitles=False,
+                    progress_callback=progress_callback,
+                    external_subtitles=external_subtitles,
+                    cancel_event=cancel_event,
+                    _origin_page_url=_origin_page_url,
+                    _resniff_attempted=_resniff_attempted,
+                    browser_mode=browser_mode,
+                    _hls_ffmpeg_fallback=_hls_ffmpeg_fallback,
+                    _subtitle_fallback_attempted=True,
+                    _mkv_fallback_attempted=_mkv_fallback_attempted,
+                )
+
+            # Container mux fallback: if mp4 merge fails due to codec incompatibility, retry as mkv
+            if not audio_only and not _mkv_fallback_attempted and any(
+                needle in err_str.lower()
+                for needle in ("ffmpegmerger", "postprocessing", "could not write header", "codec not currently supported in container")
+            ):
+                safe_print(f"\n⚠️  [Thread {thread_id}] MP4 mux failed ({err_str[:120]}). Retrying merge as MKV...")
+                return download_single_video(
+                    url=url,
+                    output_path=output_path,
+                    thread_id=thread_id,
+                    audio_only=audio_only,
+                    max_resolution=max_resolution,
+                    cookie_file=cookie_file,
+                    cookies_from_browser=cookies_from_browser,
+                    referer=referer,
+                    custom_headers=custom_headers,
+                    custom_title=custom_title,
+                    _auto_sniffed=_auto_sniffed,
+                    source_address=source_address,
+                    max_workers=max_workers,
+                    embed_subtitles=embed_subtitles,
+                    progress_callback=progress_callback,
+                    external_subtitles=external_subtitles,
+                    cancel_event=cancel_event,
+                    _origin_page_url=_origin_page_url,
+                    _resniff_attempted=_resniff_attempted,
+                    browser_mode=browser_mode,
+                    _hls_ffmpeg_fallback=_hls_ffmpeg_fallback,
+                    _subtitle_fallback_attempted=_subtitle_fallback_attempted,
+                    _mkv_fallback_attempted=True,
+                )
+
             # Browser cookie lock or DPAPI decryption errors (e.g. Brave/Chrome/Edge app-bound encryption or open lock on Windows)
             if cookies_from_browser and any(needle in err_str.lower() for needle in [
                 "cookie database", "could not copy", "cookie file", "database is locked",
@@ -2666,7 +3160,13 @@ def download_single_video(
                     embed_subtitles=embed_subtitles,
                     progress_callback=progress_callback,
                     external_subtitles=external_subtitles,
-                    cancel_event=cancel_event
+                    cancel_event=cancel_event,
+                    _origin_page_url=_origin_page_url,
+                    _resniff_attempted=_resniff_attempted,
+                    browser_mode=browser_mode,
+                    _hls_ffmpeg_fallback=_hls_ffmpeg_fallback,
+                    _subtitle_fallback_attempted=_subtitle_fallback_attempted,
+                    _mkv_fallback_attempted=_mkv_fallback_attempted,
                 )
 
             domain = (urlparse(url).netloc or '').lower()
@@ -2675,8 +3175,8 @@ def download_single_video(
                 'twitter.com', 'x.com', 'tiktok.com', 'instagram.com', 'soundcloud.com'
             ])
 
-            # Sites without native yt-dlp extractors, generic extractors, or blocked/dynamic JS pages
-            is_unsupported = not is_native_platform and (
+            # Sites without native yt-dlp extractors, generic extractors, or dynamic JS pages
+            is_unsupported = (not is_native_platform) and (not _auto_sniffed) and (
                 "[generic]" in err_str or
                 any(needle in err_str for needle in [
                     "Unsupported URL",
@@ -2697,7 +3197,7 @@ def download_single_video(
             )
 
             if is_unsupported:
-                if not _auto_sniffed and not _pre_sniff_attempted and is_sniffer_available():
+                if not _pre_sniff_attempted and is_sniffer_available():
                     print(
                         f"\n🔍 [Thread {thread_id}] Direct yt-dlp extractor unavailable or webpage blocked for this site.\n"
                         f"🤖 Universal Sniffer: Launching browser to intercept video stream (.m3u8/.mpd)..."
@@ -2717,17 +3217,16 @@ def download_single_video(
                         max_workers=max_workers,
                         embed_subtitles=embed_subtitles,
                         progress_callback=progress_callback,
-                        cancel_event=cancel_event
+                        cancel_event=cancel_event,
+                        browser_mode=browser_mode,
                     )
                     if sniffed_res is not None:
                         return sniffed_res
 
                 hint_message = (
-                    f"❌ [Thread {thread_id}] Unable to find an active video stream on '{url}'\n"
-                    f"💡 Possible reasons:\n"
-                    f"   1. The video/episode may not be aired or uploaded yet on the streaming host (e.g. unreleased/upcoming titles).\n"
-                    f"   2. The player host is protected by interactive human CAPTCHA verification.\n"
-                    f"   (If the video is currently playing in your browser, you can copy its '.m3u8' as cURL from DevTools and paste it directly)."
+                    f"❌ [Thread {thread_id}] Unable to extract stream from '{url}'\n"
+                    f"   Detail: {err_str[:220]}\n"
+                    f"💡 Tips: Try 'Visible Browser' mode or paste the '.m3u8' via DevTools -> Copy as cURL."
                 )
                 return {
                     'url': url,
@@ -2736,9 +3235,46 @@ def download_single_video(
                     'message': hint_message
                 }
 
-            if "Cloudflare" in err_str or ("403" in err_str and "Forbidden" in err_str):
-                if _auto_sniffed and not source_address:
-                    print(f"\n🔄 [Thread {thread_id}] HTTP 403 detected on streaming CDN. Retrying with IPv4 socket binding...")
+            if _auto_sniffed and not _hls_ffmpeg_fallback and any(
+                needle in err_str.lower()
+                for needle in ("did not get any data blocks", "fragment", "failed to parse", "invalid data", "empty")
+            ):
+                safe_print(f"\n🔄 [Thread {thread_id}] Native HLS error ({err_str[:100]}). Retrying with FFmpeg HLS demuxer...")
+                return download_single_video(
+                    url=url,
+                    output_path=output_path,
+                    thread_id=thread_id,
+                    audio_only=audio_only,
+                    max_resolution=max_resolution,
+                    cookie_file=cookie_file,
+                    cookies_from_browser=cookies_from_browser,
+                    referer=referer,
+                    custom_headers=custom_headers,
+                    custom_title=custom_title,
+                    _auto_sniffed=True,
+                    source_address=source_address,
+                    max_workers=max_workers,
+                    embed_subtitles=embed_subtitles,
+                    progress_callback=progress_callback,
+                    external_subtitles=external_subtitles,
+                    cancel_event=cancel_event,
+                    _origin_page_url=_origin_page_url,
+                    _resniff_attempted=_resniff_attempted,
+                    browser_mode=browser_mode,
+                    _hls_ffmpeg_fallback=True,
+                    _subtitle_fallback_attempted=_subtitle_fallback_attempted,
+                    _mkv_fallback_attempted=_mkv_fallback_attempted,
+                )
+
+            is_cf_or_403 = (
+                "Cloudflare" in err_str
+                or "HTTP Error 403" in err_str
+                or "HTTP Error 410" in err_str
+                or ("403" in err_str and "Forbidden" in err_str)
+            )
+            if is_cf_or_403 and _auto_sniffed:
+                if not source_address:
+                    print(f"\n🔄 [Thread {thread_id}] HTTP 403/Cloudflare detected on streaming CDN. Retrying with IPv4 socket binding...")
                     return download_single_video(
                         url=url,
                         output_path=output_path,
@@ -2756,16 +3292,43 @@ def download_single_video(
                         embed_subtitles=embed_subtitles,
                         progress_callback=progress_callback,
                         external_subtitles=external_subtitles,
-                        cancel_event=cancel_event
+                        cancel_event=cancel_event,
+                        _origin_page_url=_origin_page_url,
+                        _resniff_attempted=_resniff_attempted,
+                        browser_mode=browser_mode,
+                        _hls_ffmpeg_fallback=_hls_ffmpeg_fallback,
+                        _subtitle_fallback_attempted=_subtitle_fallback_attempted,
+                        _mkv_fallback_attempted=_mkv_fallback_attempted,
                     )
+                if _origin_page_url and not _resniff_attempted and is_sniffer_available():
+                    print(f"\n🔄 [Thread {thread_id}] Stream token/session expired or blocked. Re-sniffing fresh stream URL...")
+                    resniffed = _execute_stream_sniff(
+                        url=_origin_page_url,
+                        output_path=output_path,
+                        thread_id=thread_id,
+                        audio_only=audio_only,
+                        max_resolution=max_resolution,
+                        cookie_file=cookie_file,
+                        cookies_from_browser=cookies_from_browser,
+                        referer=referer,
+                        custom_headers=custom_headers,
+                        custom_title=custom_title,
+                        source_address=source_address,
+                        max_workers=max_workers,
+                        embed_subtitles=embed_subtitles,
+                        progress_callback=progress_callback,
+                        cancel_event=cancel_event,
+                        force_resniff=True,
+                        browser_mode=browser_mode,
+                    )
+                    if resniffed is not None:
+                        return resniffed
 
                 hint_message = (
-                    f"❌ [Thread {thread_id}] Protected stream: Cloudflare/CDN returned HTTP 403 Forbidden.\n"
-                    f"💡 How to bypass this:\n"
+                    f"❌ [Thread {thread_id}] Protected stream: Cloudflare/CDN returned HTTP 403 Forbidden ({err_str[:160]}).\n"
+                    f"💡 How to recover:\n"
                     f"   1. In your browser DevTools (F12 -> Network tab), right-click the '.m3u8' request.\n"
-                    f"   2. Select 'Copy' -> 'Copy as cURL'.\n"
-                    f"   3. Paste that full cURL command directly into this downloader!\n"
-                    f"      (The downloader will automatically capture your browser's session headers and bypass the block)"
+                    f"   2. Select 'Copy' -> 'Copy as cURL' and paste it here."
                 )
                 return {
                     'url': url,
@@ -2790,7 +3353,17 @@ def download_single_video(
                     f"🔄 Retrying in {retry_delay}s..."
                 )
 
-                time.sleep(retry_delay)
+                if cancel_event:
+                    if cancel_event.wait(retry_delay):
+                        return {
+                            'url': url,
+                            'success': False,
+                            'count': 0,
+                            'cancelled': True,
+                            'message': f"🛑 [Thread {thread_id}] Cancelled by user."
+                        }
+                else:
+                    time.sleep(retry_delay)
 
             else:
 
@@ -2828,7 +3401,8 @@ def download_content(
     referer: Optional[str] = None,
     custom_headers: Optional[Dict[str, str]] = None,
     embed_subtitles: bool = True,
-    progress_callback: Optional[Any] = None
+    progress_callback: Optional[Any] = None,
+    browser_mode: str = "auto",
 ) -> None:
     """
     Download video or audio content (single videos, playlists, or channels)
@@ -2978,30 +3552,30 @@ def download_content(
 
     prefetcher = None
     if len(urls) > 1 and is_sniffer_available() and not is_native_batch:
-        prefetcher = StreamPrefetcher(urls, max_workers=effective_workers, buffer_size=2)
+        prefetcher = StreamPrefetcher(urls, max_workers=effective_workers, buffer_size=2, browser_mode=browser_mode)
         prefetcher.start()
 
     try:
         with ThreadPoolExecutor(max_workers=effective_workers) as executor:
 
-            future_to_url = {}
+            future_to_meta = {}
             for i, item in enumerate(urls):
                 if i > 0 and len(urls) > 1:
                     time.sleep(1.5 if (len(urls) > 3 and not is_native_batch) else 0.5)
                 if isinstance(item, tuple):
                     u, subfolder = item[0], item[1]
-                    clean_sub = sanitize_folder_name(subfolder) if subfolder else None
-                    out_dir = os.path.join(output_path, clean_sub) if clean_sub else output_path
+                    out_dir = os.path.join(output_path, subfolder) if subfolder else output_path
                 else:
                     u = item
                     out_dir = output_path
                 out_dir = sanitize_path(out_dir)
                 os.makedirs(out_dir, exist_ok=True)
+                tid = i + 1
                 future = executor.submit(
                     download_single_video,
                     u,
                     out_dir,
-                    i + 1,
+                    tid,
                     audio_only,
                     max_resolution,
                     effective_cookie_file,
@@ -3011,15 +3585,20 @@ def download_content(
                     None,  # custom_title
                     False, # _auto_sniffed
                     None,  # source_address
-                    max_workers,
+                    effective_workers,
                     embed_subtitles,
-                    active_progress_cb
+                    active_progress_cb,
+                    None,  # external_subtitles
+                    None,  # cancel_event
+                    None,  # _origin_page_url
+                    False, # _resniff_attempted
+                    browser_mode,
                 )
-                future_to_url[future] = u
+                future_to_meta[future] = (u, tid)
 
-            for future in as_completed(future_to_url):
+            for future in as_completed(future_to_meta):
 
-                url = future_to_url[future]
+                url, tid = future_to_meta[future]
 
                 try:
                     result = future.result()
@@ -3040,7 +3619,7 @@ def download_content(
 
                 if cli_tracker:
                     cli_tracker.item_completed(
-                        thread_id=i + 1,
+                        thread_id=tid,
                         title=result.get('title') or url,
                         size_bytes=result.get('filesize'),
                         fragments=result.get('fragments'),
@@ -3175,24 +3754,33 @@ def estimate_media_size(
 
     # 1. Direct file check (.mp4, .mkv, .ts, etc.) via HEAD / byte range request
     try:
-        req = urllib.request.Request(
-            clean_url,
-            headers={'User-Agent': 'Mozilla/5.0', 'Range': 'bytes=0-0'}
-        )
+        probe_headers = {'User-Agent': 'Mozilla/5.0', 'Range': 'bytes=0-0'}
         if referer:
-            req.add_header('Referer', referer)
+            probe_headers['Referer'] = referer
         if custom_headers:
-            for k, v in custom_headers.items():
-                req.add_header(k, v)
-        with urllib.request.urlopen(req, timeout=3.0) as resp:
-            cr = resp.headers.get('Content-Range')
+            probe_headers.update(custom_headers)
+        try:
+            from curl_cffi import requests as c_requests
+            resp_c = c_requests.get(clean_url, headers=probe_headers, impersonate="chrome", timeout=3.0)
+            cr = resp_c.headers.get('Content-Range')
             if cr and '/' in cr:
                 tot = cr.split('/')[-1]
                 if tot.isdigit() and int(tot) > 1024:
                     return int(tot)
-            cl = resp.headers.get('Content-Length')
+            cl = resp_c.headers.get('Content-Length')
             if cl and cl.isdigit() and int(cl) > 1024:
                 return int(cl)
+        except Exception:
+            req = urllib.request.Request(clean_url, headers=probe_headers)
+            with urllib.request.urlopen(req, timeout=3.0) as resp:
+                cr = resp.headers.get('Content-Range')
+                if cr and '/' in cr:
+                    tot = cr.split('/')[-1]
+                    if tot.isdigit() and int(tot) > 1024:
+                        return int(tot)
+                cl = resp.headers.get('Content-Length')
+                if cl and cl.isdigit() and int(cl) > 1024:
+                    return int(cl)
     except Exception:
         pass
 

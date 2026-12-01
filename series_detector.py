@@ -7,6 +7,7 @@ episode lists for playlist-style series downloads.
 
 import os
 import re
+import threading
 from dataclasses import dataclass
 from typing import Optional, Tuple, List
 from urllib.parse import urlparse, urlunparse, parse_qs
@@ -70,6 +71,11 @@ class EpisodePattern:
                 target_lead = self.lead_without_season
             elif self.season_match and self.lead_without_season is not None:
                 sm = self.season_match
+                if sm.get('sxe_x'):
+                    s_width = len(sm.get('num', '')) if str(sm.get('num', '')).startswith('0') else 1
+                    s_fmt = str(season_num).zfill(s_width)
+                    new_path = f"{self.lead_without_season}{sm.get('sep', '/')}{s_fmt}{sm['sxe_x']}{formatted_num}{self.suffix}"
+                    return urlunparse(self.parsed_url._replace(path=new_path))
                 new_season_str = f"{sm.get('sep', '-')}{sm.get('word', 'season')}{sm.get('num_sep', '-')}{season_num}"
                 target_lead = f"{self.lead_without_season}{new_season_str}"
             elif self.season_number is None and not omit_season_slug:
@@ -148,12 +154,16 @@ _EPISODE_MARKER_RE = re.compile(r'[-_/]+(?:episode|ep|e|season|s\d+)?[-_/]*$', r
 _HYPHEN_UNDERSCORE_RE = re.compile(r'[-_]+')
 
 _SEASON_IN_PATH_RE = re.compile(
-    r'(?P<sep>[-_/]+)(?P<word>season|s)(?P<num_sep>[-_/]?)(?P<num>\d+)(?=$|[-_/])',
+    r'(?P<sep>[-_/]+)(?P<word>season|s)(?P<num_sep>[-_/]?)(?P<num>\d+)(?=$|[-_/]|e\d+)',
     re.I
 )
 
 _EPISODE_KEYWORD_RE = re.compile(
     r'^(?P<lead>.*?)(?P<prefix>[-_/]?(?:episode|ep|e)[-_/]?)(?P<num>\d+)(?P<suffix>/|\.[a-zA-Z0-9]+|$)',
+    re.I
+)
+_EPISODE_S_X_E_RE = re.compile(
+    r'^(?P<lead>.*?)(?P<sx_sep>[-_/]?)(?P<sx_num>\d+)(?P<sx_x>x)(?P<num>\d+)(?P<suffix>/|\.[a-zA-Z0-9]+|$)',
     re.I
 )
 _EPISODE_TRAILING_RE = re.compile(
@@ -291,9 +301,11 @@ def detect_episode_pattern(url: str) -> Optional[EpisodePattern]:
                 lead_without_season=path
             )
 
-    # Pattern 2: Explicit episode keyword in path (episode-9, ep-09, ep9, e09, episode/9, e-1, ep-1)
-    # Matches: .../slug-episode-9/ or .../slug/ep-09.html or ...-e-1/
+    # Pattern 2: Explicit episode keyword in path (episode-9, ep-09, ep9, e09, s01e02, 1x02)
     m = _EPISODE_KEYWORD_RE.search(path)
+
+    if not m:
+        m = _EPISODE_S_X_E_RE.search(path)
 
     # Pattern 3: Trailing standalone sequence number in path (/watch/slug/9 or /watch/slug-9/)
     if not m:
@@ -303,7 +315,10 @@ def detect_episode_pattern(url: str) -> Optional[EpisodePattern]:
         return None
 
     lead = m.group('lead')
-    prefix = m.group('prefix')
+    if m.re is _EPISODE_S_X_E_RE:
+        prefix = f"{m.group('sx_sep')}{m.group('sx_num')}{m.group('sx_x')}"
+    else:
+        prefix = m.group('prefix')
     num_str = m.group('num')
     suffix = m.group('suffix')
 
@@ -316,20 +331,30 @@ def detect_episode_pattern(url: str) -> Optional[EpisodePattern]:
     except ValueError:
         return None
 
-    # Detect season in lead path
+    # Detect season in lead path (or directly from 1x02 notation)
     season_num = None
     lead_no_season = lead
     season_match_dict = None
-    m_season = _SEASON_IN_PATH_RE.search(lead)
-    if m_season:
-        season_num = int(m_season.group('num'))
-        season_match_dict = m_season.groupdict()
-        lead_no_season = lead[:m_season.start()] + lead[m_season.end():]
-        main_title = clean_series_title(lead_no_season)
+    if m.re is _EPISODE_S_X_E_RE:
+        season_num = int(m.group('sx_num'))
+        season_match_dict = {
+            'sep': m.group('sx_sep'),
+            'sxe_x': m.group('sx_x'),
+            'num': m.group('sx_num'),
+        }
+        main_title = clean_series_title(lead)
         series_title = f"{main_title} Season {season_num}"
     else:
-        main_title = clean_series_title(lead)
-        series_title = main_title
+        m_season = _SEASON_IN_PATH_RE.search(lead)
+        if m_season:
+            season_num = int(m_season.group('num'))
+            season_match_dict = m_season.groupdict()
+            lead_no_season = lead[:m_season.start()] + lead[m_season.end():]
+            main_title = clean_series_title(lead_no_season)
+            series_title = f"{main_title} Season {season_num}"
+        else:
+            main_title = clean_series_title(lead)
+            series_title = main_title
 
     # Only pad if original string starts with '0' (e.g. '01', '09'). Normal numbers like '13' or '1' are unpadded!
     padding = len(num_str) if num_str.startswith('0') else 1
@@ -353,6 +378,9 @@ def detect_episode_pattern(url: str) -> Optional[EpisodePattern]:
 import json
 import tempfile
 
+_DOH_LOCK = threading.RLock()
+_COOKIE_LOCK = threading.RLock()
+_NETOUT_SEASON_CACHE: dict = {}
 _doh_cache: dict = {}
 _domain_cookies: dict = {}
 _COOKIE_CACHE_FILE = os.path.join(tempfile.gettempdir(), "uvd_session_cookies.json")
@@ -361,23 +389,27 @@ _COOKIE_CACHE_FILE = os.path.join(tempfile.gettempdir(), "uvd_session_cookies.js
 def _load_domain_cookies() -> None:
     """Load cached domain clearance cookies from temporary disk storage."""
     global _domain_cookies
-    if not _domain_cookies and os.path.exists(_COOKIE_CACHE_FILE):
-        try:
-            with open(_COOKIE_CACHE_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                if isinstance(data, dict):
-                    _domain_cookies.update(data)
-        except Exception:
-            pass
+    with _COOKIE_LOCK:
+        if not _domain_cookies and os.path.exists(_COOKIE_CACHE_FILE):
+            try:
+                with open(_COOKIE_CACHE_FILE, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                    if isinstance(data, dict):
+                        _domain_cookies.update(data)
+            except Exception:
+                pass
 
 
 def _save_domain_cookies() -> None:
-    """Persist cached domain clearance cookies to temporary disk storage."""
-    try:
-        with open(_COOKIE_CACHE_FILE, "w", encoding="utf-8") as f:
-            json.dump(_domain_cookies, f)
-    except Exception:
-        pass
+    """Persist cached domain clearance cookies atomically to temporary disk storage."""
+    with _COOKIE_LOCK:
+        try:
+            tmp_fd, tmp_path = tempfile.mkstemp(prefix="uvd_ck_", suffix=".tmp", dir=os.path.dirname(_COOKIE_CACHE_FILE))
+            with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
+                json.dump(_domain_cookies, f)
+            os.replace(tmp_path, _COOKIE_CACHE_FILE)
+        except Exception:
+            pass
 
 
 def resolve_doh_ip(domain: str) -> Optional[str]:
@@ -385,8 +417,9 @@ def resolve_doh_ip(domain: str) -> Optional[str]:
     if not domain:
         return None
     clean_domain = domain.split(':')[0]
-    if clean_domain in _doh_cache:
-        return _doh_cache[clean_domain]
+    with _DOH_LOCK:
+        if clean_domain in _doh_cache:
+            return _doh_cache[clean_domain]
     try:
         from curl_cffi import requests as c_requests
         r = c_requests.get(
@@ -404,7 +437,8 @@ def resolve_doh_ip(domain: str) -> Optional[str]:
             # Prioritize 104.x over 172.67.x (Cloudflare subnets commonly reset by Indian ISPs)
             ips.sort(key=lambda ip: (0 if ip.startswith("104.") else 1, ip))
             ip = ips[0]
-            _doh_cache[clean_domain] = ip
+            with _DOH_LOCK:
+                _doh_cache[clean_domain] = ip
             return ip
     except Exception:
         pass
@@ -412,7 +446,7 @@ def resolve_doh_ip(domain: str) -> Optional[str]:
 
 
 def fetch_page_html(url: str, timeout: float = 15.0) -> Optional[str]:
-    """Fetch webpage HTML using curl_cffi with DoH resolution and cookie caching, falling back to headless Playwright with challenge handling."""
+    """Fetch webpage HTML using curl_cffi with DoH resolution and cookie caching, falling back to headless Playwright."""
     _load_domain_cookies()
     domain = (urlparse(url).netloc or '').split(':')[0]
     doh_ip = resolve_doh_ip(domain)
@@ -422,7 +456,8 @@ def fetch_page_html(url: str, timeout: float = 15.0) -> Optional[str]:
         curl_opts[CurlOpt.RESOLVE] = [f"{domain}:443:{doh_ip}"]
 
     # 1. Fast attempt with curl_cffi using cached cookies
-    cookies = _domain_cookies.get(domain, {})
+    with _COOKIE_LOCK:
+        cookies = dict(_domain_cookies.get(domain, {}))
     for _ in range(2):
         try:
             from curl_cffi import requests as c_requests
@@ -432,7 +467,8 @@ def fetch_page_html(url: str, timeout: float = 15.0) -> Optional[str]:
                 if "quick check" not in t_lower and "just a moment" not in t_lower and "attention required" not in t_lower:
                     if hasattr(r, 'cookies') and r.cookies:
                         try:
-                            _domain_cookies.setdefault(domain, {}).update(r.cookies.get_dict())
+                            with _COOKIE_LOCK:
+                                _domain_cookies.setdefault(domain, {}).update(r.cookies.get_dict())
                             _save_domain_cookies()
                         except Exception:
                             pass
@@ -440,113 +476,121 @@ def fetch_page_html(url: str, timeout: float = 15.0) -> Optional[str]:
         except Exception:
             pass
 
-    # 2. Headless Playwright with challenge and interstitial bypass
+    # 2. Headless Playwright fallback (serialized with _SNIFFER_SEMAPHORE to avoid concurrent Chromium spikes)
     try:
-        from stream_sniffer import is_sniffer_available, _find_browser_channel
+        from stream_sniffer import is_sniffer_available, _find_browser_channel, _SNIFFER_SEMAPHORE
         if is_sniffer_available():
             from playwright.sync_api import sync_playwright
-            with sync_playwright() as p:
-                channel = _find_browser_channel()
-                launch_kwargs = {
-                    "headless": True,
-                    "args": [
-                        "--disable-blink-features=AutomationControlled",
-                        "--autoplay-policy=no-user-gesture-required",
-                        "--enable-features=DnsOverHttps",
-                        "--dns-over-https-mode=secure",
-                        "--dns-over-https-templates=https://dns.google/dns-query{?dns}"
-                    ]
-                }
-                if channel:
-                    launch_kwargs["channel"] = channel
-                rules = []
-                if doh_ip:
-                    rules.append(f"MAP {domain} {doh_ip}")
-                for host in ["vsembed.ru", "vidsrc.fyi", "stellarconductornexus.com", "vidsrc.mov"]:
-                    hip = resolve_doh_ip(host)
-                    if hip:
-                        rules.append(f"MAP {host} {hip}")
-                if rules:
-                    launch_kwargs["args"].append(f"--host-resolver-rules={', '.join(rules)}")
-
-                browser = p.chromium.launch(**launch_kwargs)
-                context = browser.new_context(
-                    viewport={"width": 1280, "height": 720},
-                    user_agent=(
-                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                        "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-                    )
-                )
-                context.add_init_script("Object.defineProperty(navigator, 'webdriver', { get: () => undefined });")
-
-                # Pre-seed clearance cookies if cached
-                if cookies:
-                    try:
-                        pw_cookies = [
-                            {"name": k, "value": v, "domain": domain, "path": "/"}
-                            for k, v in cookies.items()
+            _SNIFFER_SEMAPHORE.acquire()
+            try:
+                with sync_playwright() as p:
+                    channel = _find_browser_channel()
+                    launch_kwargs = {
+                        "headless": True,
+                        "args": [
+                            "--disable-blink-features=AutomationControlled",
+                            "--autoplay-policy=no-user-gesture-required",
+                            "--enable-features=DnsOverHttps",
+                            "--dns-over-https-mode=secure",
+                            "--dns-over-https-templates=https://dns.google/dns-query{?dns}"
                         ]
-                        context.add_cookies(pw_cookies)
-                    except Exception:
-                        pass
-
-                page = context.new_page()
-                page.route("**/*disable-devtool*", lambda r: r.abort())
-                try:
-                    page.goto(url, timeout=20000, wait_until="domcontentloaded")
-                except Exception:
-                    pass
-
-                interstitial_selectors = [
-                    '#b', 'button:has-text("Continue")', 'a:has-text("Continue")',
-                    'button:has-text("Proceed")', 'a:has-text("Proceed")',
-                    'button:has-text("Verify")'
-                ]
-
-                content = None
-                for _ in range(25):
-                    page.wait_for_timeout(500)
-                    # Check for interstitial buttons that are enabled
-                    try:
-                        for sel in interstitial_selectors:
-                            btn = page.locator(sel).first
-                            if btn.is_visible(timeout=80) and btn.is_enabled(timeout=80):
-                                btn.click(force=True, timeout=500)
-                                page.wait_for_timeout(300)
-                                break
-                    except Exception:
-                        pass
+                    }
+                    if channel:
+                        launch_kwargs["channel"] = channel
+                    rules = []
+                    if doh_ip:
+                        rules.append(f"MAP {domain} {doh_ip}")
+                    for host in ["vsembed.ru", "vidsrc.fyi", "stellarconductornexus.com", "vidsrc.mov"]:
+                        hip = resolve_doh_ip(host)
+                        if hip:
+                            rules.append(f"MAP {host} {hip}")
+                    if rules:
+                        launch_kwargs["args"].append(f"--host-resolver-rules={', '.join(rules)}")
 
                     try:
-                        curr_title = page.title().lower()
-                        if curr_title and not any(x in curr_title for x in ["quick check", "just a moment", "loading", "attention required"]):
-                            # Wait for episode card elements to mount in DOM
+                        browser = p.chromium.launch(**launch_kwargs)
+                    except Exception:
+                        launch_kwargs.pop("channel", None)
+                        browser = p.chromium.launch(**launch_kwargs)
+
+                    try:
+                        context = browser.new_context(viewport={"width": 1280, "height": 720})
+                        context.add_init_script("Object.defineProperty(navigator, 'webdriver', { get: () => undefined });")
+
+                        # Pre-seed clearance cookies if cached
+                        if cookies:
                             try:
-                                page.wait_for_selector(".ep-card, #movie-episodes a, .season-pill, .ep-item, .ssl-item, .episode-item", timeout=1500)
+                                pw_cookies = [
+                                    {"name": k, "value": v, "domain": domain, "path": "/"}
+                                    for k, v in cookies.items()
+                                ]
+                                context.add_cookies(pw_cookies)
                             except Exception:
                                 pass
-                            c = page.content()
-                            if len(c) > 1000 and not any(x in c.lower() for x in ["quick check", "just a moment", "attention required"]):
-                                # If page is an intermediate 37KB skeleton without episode cards rendered yet, give JS another second to hydrate
-                                if len(c) < 55000 and ".ep-card" not in c and any(kw in c.lower() for kw in ["movie-episodes", "season-pill", "episodes"]):
-                                    page.wait_for_timeout(1000)
+
+                        page = context.new_page()
+                        page.route("**/*disable-devtool*", lambda r: r.abort())
+                        try:
+                            page.goto(url, timeout=20000, wait_until="domcontentloaded")
+                        except Exception:
+                            pass
+
+                        interstitial_selectors = [
+                            '#b', 'button:has-text("Continue")', 'a:has-text("Continue")',
+                            'button:has-text("Proceed")', 'a:has-text("Proceed")',
+                        ]
+
+                        content = None
+                        for _ in range(25):
+                            page.wait_for_timeout(500)
+                            try:
+                                for sel in interstitial_selectors:
+                                    btn = page.locator(sel).first
+                                    if btn.is_visible(timeout=80) and btn.is_enabled(timeout=80):
+                                        btn.click(force=True, timeout=500)
+                                        page.wait_for_timeout(300)
+                                        break
+                            except Exception:
+                                pass
+
+                            try:
+                                curr_title = page.title().lower()
+                                if curr_title and not any(x in curr_title for x in ["quick check", "just a moment", "loading", "attention required"]):
+                                    try:
+                                        page.wait_for_selector(".ep-card, #movie-episodes a, .season-pill, .ep-item, .ssl-item, .episode-item", timeout=1500)
+                                    except Exception:
+                                        pass
                                     c = page.content()
-                                content = c
-                                break
-                    except Exception:
-                        pass
+                                    if len(c) > 1000 and not any(x in c.lower() for x in ["quick check", "just a moment", "attention required"]):
+                                        if len(c) < 55000 and ".ep-card" not in c and any(kw in c.lower() for kw in ["movie-episodes", "season-pill", "episodes"]):
+                                            page.wait_for_timeout(1000)
+                                            c = page.content()
+                                        content = c
+                                        break
+                            except Exception:
+                                pass
 
-                # Cache domain cookies from browser session
-                try:
-                    cks = context.cookies()
-                    if cks:
-                        _domain_cookies[domain] = {ck['name']: ck['value'] for ck in cks if ck.get('name') and ck.get('value')}
-                        _save_domain_cookies()
-                except Exception:
-                    pass
+                        # Cache domain cookies from browser session
+                        try:
+                            cks = context.cookies()
+                            if cks:
+                                with _COOKIE_LOCK:
+                                    for ck in cks:
+                                        dom = (ck.get('domain') or '').lstrip('.') or domain
+                                        if ck.get('name') and ck.get('value'):
+                                            _domain_cookies.setdefault(dom, {})[ck['name']] = ck['value']
+                                _save_domain_cookies()
+                        except Exception:
+                            pass
 
-                browser.close()
-                return content
+                        return content
+                    finally:
+                        try:
+                            browser.close()
+                        except Exception:
+                            pass
+            finally:
+                _SNIFFER_SEMAPHORE.release()
     except Exception:
         pass
 
@@ -593,7 +637,10 @@ def is_soft_404_or_home(html: str, target_url: str, pattern: Optional[EpisodePat
     title_match = re.search(r'<title>(.*?)</title>', html, re.I | re.S)
     if title_match:
         title = title_match.group(1).strip().lower()
-        if any(err in title for err in ["404", "not found", "page not found", "error", "oops", "quick check", "just a moment", "attention required"]):
+        if (
+            any(err in title for err in ["404", "not found", "page not found", "oops", "quick check", "just a moment", "attention required"])
+            or re.search(r'\berror\b', title)
+        ):
             return True
         if series_title:
             words = [
@@ -875,6 +922,7 @@ def extract_episodes_from_page_content(html: str, pattern: EpisodePattern) -> Li
 
 def check_episode_exists(url: str, pattern: Optional[EpisodePattern] = None, timeout: float = 8.0) -> bool:
     """Fast check whether an episode URL exists on the target web server, filtering out soft-404 homepages."""
+    _load_domain_cookies()
     domain = (urlparse(url).netloc or '').split(':')[0].lower()
 
     if any(k in domain for k in ('netout', 'vidout', 'watchout')):
@@ -894,12 +942,42 @@ def check_episode_exists(url: str, pattern: Optional[EpisodePattern] = None, tim
                 e_val = qs.get('e', ['1'])[0]
 
             if series_id:
+                cache_key = (series_id, str(s_val))
+                with _DOH_LOCK:
+                    cached_eps = _NETOUT_SEASON_CACHE.get(cache_key)
+                if cached_eps is not None:
+                    return int(e_val) in cached_eps
+
                 gh_url = f'https://raw.githubusercontent.com/Watchout2025/api/refs/heads/main/hls/tv/{series_id}/S{s_val}.json'
-                req = urllib.request.Request(gh_url, headers={'User-Agent': 'Mozilla/5.0'})
-                with urllib.request.urlopen(req, timeout=3.0) as r:
-                    if r.status == 200:
-                        ep_map = json.loads(r.read().decode('utf-8'))
-                        return str(e_val) in ep_map or f"E{e_val}" in ep_map or int(e_val) in ep_map
+                try:
+                    req = urllib.request.Request(gh_url, headers={'User-Agent': 'Mozilla/5.0'})
+                    with urllib.request.urlopen(req, timeout=3.0) as r:
+                        raw_body = r.read().decode('utf-8', errors='ignore').strip()
+                        if r.status == 200 and raw_body:
+                            ep_map = json.loads(raw_body)
+                            if isinstance(ep_map, dict) and ep_map:
+                                return str(e_val) in ep_map or f"E{e_val}" in ep_map or int(e_val) in ep_map
+                except Exception:
+                    pass
+
+                # Fallback to TMDB season metadata via curl_cffi when GitHub S{s}.json mirror is empty/missing
+                try:
+                    from curl_cffi import requests as c_requests
+                    for tmdb_season_url in (
+                        f'https://db.wecollege.net/3/tv/{series_id}/season/{s_val}',
+                        f'https://api.cinewave.qzz.io/api/tmdb?path=/tv/{series_id}/season/{s_val}',
+                    ):
+                        resp_t = c_requests.get(tmdb_season_url, impersonate="chrome", timeout=4.0)
+                        if resp_t.status_code == 200:
+                            tdata = resp_t.json()
+                            eps_list = tdata.get('episodes') or []
+                            ep_nums = {int(ep.get('episode_number')) for ep in eps_list if ep.get('episode_number') is not None}
+                            if ep_nums:
+                                with _DOH_LOCK:
+                                    _NETOUT_SEASON_CACHE[cache_key] = ep_nums
+                                return int(e_val) in ep_nums
+                except Exception:
+                    pass
             return False
         except Exception:
             return False
@@ -913,7 +991,8 @@ def check_episode_exists(url: str, pattern: Optional[EpisodePattern] = None, tim
         curl_opts = {}
         if doh_ip:
             curl_opts[CurlOpt.RESOLVE] = [f"{domain}:443:{doh_ip}"]
-        cookies = _domain_cookies.get(domain, {})
+        with _COOKIE_LOCK:
+            cookies = dict(_domain_cookies.get(domain, {}))
         for attempt in range(2):
             resp = c_requests.get(url, impersonate="chrome", timeout=timeout, cookies=cookies, allow_redirects=True, curl_options=curl_opts)
             if resp.status_code == 200:
@@ -1348,4 +1427,14 @@ def detect_series_from_page(url: str) -> Optional[EpisodePattern]:
         if best_match is None or score < (best_match[0], best_match[1]):
             best_match = (score[0], score[1], cand_pattern)
 
-    return best_match[2] if best_match else None
+    if best_match:
+        chosen = best_match[2]
+        canon = extract_canonical_show_title(html)
+        if canon:
+            chosen.main_series_title = canon
+            if chosen.season_number:
+                chosen.series_title = f"{canon} Season {chosen.season_number}"
+            else:
+                chosen.series_title = canon
+        return chosen
+    return None

@@ -12,7 +12,11 @@ echo The web browser will open automatically.
 echo Keep this window open while using the web application.
 echo.
 
-python server.py --host 127.0.0.1 --port 8000
+if exist "venv\Scripts\python.exe" (
+    "venv\Scripts\python.exe" server.py --host 127.0.0.1 --port 8000
+) else (
+    python server.py --host 127.0.0.1 --port 8000
+)
 
 if %ERRORLEVEL% NEQ 0 (
     echo.

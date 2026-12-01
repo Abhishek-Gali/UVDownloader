@@ -25,10 +25,12 @@ document.addEventListener('DOMContentLoaded', () => {
   const resetDirBtn = document.getElementById('resetDirBtn');
   const subfolderInput = document.getElementById('subfolderInput');
   const cookiesBrowserSelect = document.getElementById('cookiesBrowserSelect');
+  const openBrowserBtn = document.getElementById('openBrowserBtn');
   const cookieFileGroup = document.getElementById('cookieFileGroup');
   const cookieFileInput = document.getElementById('cookieFileInput');
   const browseCookieFileBtn = document.getElementById('browseCookieFileBtn');
   const refererInput = document.getElementById('refererInput');
+  const snifferModeSelect = document.getElementById('snifferModeSelect');
   const submitDownloadBtn = document.getElementById('submitDownloadBtn');
   const btnSpinner = document.getElementById('btnSpinner');
   const btnSubmitText = document.getElementById('btnSubmitText');
@@ -109,6 +111,21 @@ document.addEventListener('DOMContentLoaded', () => {
   let detectedSeriesPattern = null;
   let metadataTimer = null;
   let defaultDownloadsDir = '';
+  const knownActiveTasks = new Set();
+
+  function getActiveOutputDirQuery() {
+    const val = outputDirInput && outputDirInput.value ? outputDirInput.value.trim() : '';
+    if (val && val !== defaultDownloadsDir) {
+      return `output_dir=${encodeURIComponent(val)}`;
+    }
+    return '';
+  }
+
+  function appendOutputDirParam(baseUrl) {
+    const q = getActiveOutputDirQuery();
+    if (!q) return baseUrl;
+    return baseUrl + (baseUrl.includes('?') ? '&' : '?') + q;
+  }
 
   // =========================================================================
   // Format & Location Handlers
@@ -128,6 +145,8 @@ document.addEventListener('DOMContentLoaded', () => {
         if (data.success && data.path) {
           outputDirInput.value = data.path;
           showToast('Destination set to: ' + data.path, 'ok');
+          fetchStats();
+          fetchLibrary();
         }
       } catch (err) {
         showToast('Could not open folder picker: ' + err.message, 'bad');
@@ -143,15 +162,53 @@ document.addEventListener('DOMContentLoaded', () => {
       if (defaultDownloadsDir) {
         outputDirInput.value = defaultDownloadsDir;
         showToast('Reset destination to default downloads directory', 'ok');
+        fetchStats();
+        fetchLibrary();
       }
     });
   }
 
+  function updateBrowserActionVisibility() {
+    if (!cookiesBrowserSelect) return;
+    const val = cookiesBrowserSelect.value;
+    if (cookieFileGroup) {
+      cookieFileGroup.hidden = (val !== 'file');
+    }
+    if (openBrowserBtn) {
+      const showLaunch = Boolean(val && val !== 'file');
+      openBrowserBtn.hidden = !showLaunch;
+      if (showLaunch) {
+        const label = val.charAt(0).toUpperCase() + val.slice(1);
+        openBrowserBtn.textContent = `Open ${label}`;
+      }
+    }
+  }
+
   // Cookie Authentication Source Selector
   if (cookiesBrowserSelect) {
-    cookiesBrowserSelect.addEventListener('change', () => {
-      if (cookieFileGroup) {
-        cookieFileGroup.hidden = (cookiesBrowserSelect.value !== 'file');
+    cookiesBrowserSelect.addEventListener('change', updateBrowserActionVisibility);
+    updateBrowserActionVisibility();
+  }
+
+  if (openBrowserBtn) {
+    openBrowserBtn.addEventListener('click', async () => {
+      const browser = cookiesBrowserSelect ? cookiesBrowserSelect.value : '';
+      if (!browser || browser === 'file') return;
+      const urls = parseUrls(urlInput.value);
+      const targetUrl = urls.length ? urls[0] : null;
+      openBrowserBtn.disabled = true;
+      try {
+        const res = await fetch('/api/open-browser', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ browser, url: targetUrl })
+        });
+        const data = await res.json();
+        showToast(data.message || `Launched ${browser}`, data.success ? 'ok' : 'bad');
+      } catch (err) {
+        showToast('Failed to open browser: ' + err.message, 'bad');
+      } finally {
+        openBrowserBtn.disabled = false;
       }
     });
   }
@@ -220,19 +277,28 @@ document.addEventListener('DOMContentLoaded', () => {
 
   function parseUrls(text) {
     if (!text || !text.trim()) return [];
+    const trimmed = text.trim();
+    const lower = trimmed.toLowerCase();
     // If it's a curl command, treat as 1 command
-    if (text.trim().toLowerCase().startsWith('curl ')) {
-      return [text.trim()];
+    if (lower.startsWith('curl ') || lower.startsWith('curl.exe ')) {
+      return [trimmed];
     }
-    return text
-      .split(/[,\n\r\t]+/)
+    return trimmed
+      .split(/[,\s\n\r\t]+/)
       .map(u => u.trim())
       .filter(u => u.length > 0 && (u.startsWith('http://') || u.startsWith('https://') || u.includes('.')));
   }
 
   urlInput.addEventListener('input', () => {
+    // Reset stale series pattern whenever URL input changes
+    detectedSeriesPattern = null;
+    seriesPanel.hidden = true;
+    if (scopeAllSeasonsChip) scopeAllSeasonsChip.hidden = true;
+
     const rawVal = urlInput.value.trim();
-    if (rawVal.toLowerCase().startsWith('curl ') || rawVal.toLowerCase().startsWith('curl.exe ')) {
+    const rawLower = rawVal.toLowerCase();
+    if (rawLower.startsWith('curl ') || rawLower.startsWith('curl.exe ')) {
+      clearTimeout(metadataTimer);
       urlCountDisplay.textContent = '🌐 DevTools cURL command detected';
       previewTitleText.textContent = 'Browser DevTools cURL Command';
       previewUploaderTag.textContent = 'source: cURL session';
@@ -246,11 +312,13 @@ document.addEventListener('DOMContentLoaded', () => {
     const urls = parseUrls(urlInput.value);
     urlCountDisplay.textContent = `${urls.length} item${urls.length === 1 ? '' : 's'} detected`;
 
-    // Debounce metadata check if single URL
+    // Debounce metadata & passive series check if single URL
     clearTimeout(metadataTimer);
-    if (urls.length === 1 && !urls[0].startsWith('curl ')) {
+    if (urls.length === 1) {
+      const singleUrl = urls[0];
       metadataTimer = setTimeout(() => {
-        fetchMetadata(urls[0]);
+        fetchMetadata(singleUrl);
+        probeSeriesUrl(singleUrl, true);
       }, 700);
     } else if (urls.length > 1) {
       previewTitleText.textContent = `Batch of ${urls.length} media targets queued`;
@@ -259,6 +327,8 @@ document.addEventListener('DOMContentLoaded', () => {
       previewTypeTag.textContent = 'multi-queue';
       previewStatusBadge.textContent = 'batch ready';
       previewStatusBadge.className = 'chip chip-cool';
+    } else {
+      resetPreview();
     }
   });
 
@@ -292,10 +362,17 @@ document.addEventListener('DOMContentLoaded', () => {
     previewStatusBadge.className = 'chip chip-cool';
 
     try {
+      const isCookieFile = cookiesBrowserSelect && cookiesBrowserSelect.value === 'file';
+      const metaPayload = {
+        url: targetUrl,
+        cookies_browser: isCookieFile ? null : ((cookiesBrowserSelect && cookiesBrowserSelect.value) || null),
+        cookie_file: isCookieFile ? ((cookieFileInput && cookieFileInput.value.trim()) || null) : null,
+        referer: (refererInput && refererInput.value.trim()) ? refererInput.value.trim() : null
+      };
       const res = await fetch('/api/metadata', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: targetUrl })
+        body: JSON.stringify(metaPayload)
       });
       const data = await res.json();
 
@@ -349,44 +426,67 @@ document.addEventListener('DOMContentLoaded', () => {
     return `${m}m ${s}s`;
   }
 
-  probeSeriesBtn.addEventListener('click', async () => {
-    const urls = parseUrls(urlInput.value);
-    if (!urls.length) {
-      showToast('Enter a URL to probe for series episodes', 'bad');
-      return;
+  async function probeSeriesUrl(targetUrl, silent = false) {
+    if (!targetUrl) return;
+    if (!silent) {
+      probeSeriesBtn.disabled = true;
+      showToast('Probing URL structure and episodes…', 'normal');
     }
-
-    probeSeriesBtn.disabled = true;
-    showToast('Probing URL structure and episodes…', 'normal');
 
     try {
       const res = await fetch('/api/probe-series', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: urls[0] })
+        body: JSON.stringify({ url: targetUrl })
       });
       const data = await res.json();
 
       if (data.detected) {
         detectedSeriesPattern = data;
         seriesPanel.hidden = false;
-        seriesBadge.textContent = `S${data.season_num || 1} · ${data.total_detected} eps`;
-        seriesDetailsText.textContent = `Detected "${data.series_title || 'Series'}" (Season ${data.season_num || 1}, Episodes ${data.start_ep} to ${data.end_ep}).`;
+        const seasons = Array.isArray(data.seasons) ? data.seasons : [];
+        const seasonSuffix = seasons.length > 1 ? ` · ${seasons.length} seasons` : '';
+        seriesBadge.textContent = `S${data.season_num || 1} · ${data.total_detected} eps${seasonSuffix}`;
+        let details = `Detected "${data.series_title || 'Series'}" (Season ${data.season_num || 1}, Episodes ${data.start_ep} to ${data.end_ep}).`;
+        if (seasons.length > 1) {
+          const breakdown = seasons
+            .map((s) => `S${s.season_num} (${s.episode_count ?? (s.end_ep - s.start_ep + 1)} eps)`)
+            .join(', ');
+          details += ` Seasons: ${breakdown}.`;
+        }
+        seriesDetailsText.textContent = details;
         rangeStart.value = data.start_ep;
         rangeEnd.value = data.end_ep;
         if (scopeAllSeasonsChip) {
           scopeAllSeasonsChip.hidden = !data.has_multi_seasons;
         }
-        showToast(`Detected series: ${data.total_detected} episodes found!`, 'ok');
+        if (!silent) {
+          showToast(`Detected series: ${data.total_detected} episodes found!`, 'ok');
+        }
       } else {
         seriesPanel.hidden = true;
-        showToast(data.message || 'No series pattern detected for this URL', 'normal');
+        if (!silent) {
+          showToast(data.message || 'No series pattern detected for this URL', 'normal');
+        }
       }
     } catch (err) {
-      showToast('Series probe failed: ' + err.message, 'bad');
+      if (!silent) {
+        showToast('Series probe failed: ' + err.message, 'bad');
+      }
     } finally {
-      probeSeriesBtn.disabled = false;
+      if (!silent) {
+        probeSeriesBtn.disabled = false;
+      }
     }
+  }
+
+  probeSeriesBtn.addEventListener('click', () => {
+    const urls = parseUrls(urlInput.value);
+    if (!urls.length) {
+      showToast('Enter a URL to probe for series episodes', 'bad');
+      return;
+    }
+    probeSeriesUrl(urls[0], false);
   });
 
   inspectFormatsBtn.addEventListener('click', async () => {
@@ -400,10 +500,16 @@ document.addEventListener('DOMContentLoaded', () => {
     showToast('Querying available video/audio streams…', 'normal');
 
     try {
+      const isCookieFile = cookiesBrowserSelect.value === 'file';
       const res = await fetch('/api/inspect-formats', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: urls[0] })
+        body: JSON.stringify({
+          url: urls[0],
+          cookies_browser: isCookieFile ? null : (cookiesBrowserSelect.value || null),
+          cookie_file: isCookieFile ? (cookieFileInput.value.trim() || null) : null,
+          referer: (refererInput && refererInput.value.trim()) ? refererInput.value.trim() : null
+        })
       });
       const data = await res.json();
 
@@ -424,11 +530,12 @@ document.addEventListener('DOMContentLoaded', () => {
     formatTableBody.innerHTML = '';
     formats.forEach(f => {
       const tr = document.createElement('tr');
+      const details = f.note || [f.vcodec !== 'none' ? f.vcodec : null, f.acodec !== 'none' ? f.acodec : null].filter(Boolean).join(' / ') || '--';
       tr.innerHTML = `
         <td class="measured">${escapeHtml(f.format_id || '--')}</td>
         <td><span class="chip chip-neutral">${escapeHtml(f.ext || '--')}</span></td>
         <td class="measured">${escapeHtml(f.resolution || (f.height ? f.height + 'p' : 'audio only'))}</td>
-        <td>${escapeHtml(f.note || f.vcodec || f.acodec || '--')}</td>
+        <td>${escapeHtml(details)}</td>
       `;
       formatTableBody.appendChild(tr);
     });
@@ -437,6 +544,14 @@ document.addEventListener('DOMContentLoaded', () => {
   closeFormatModalBtn.addEventListener('click', () => {
     formatInspectorModal.hidden = true;
   });
+
+  if (formatInspectorModal) {
+    formatInspectorModal.addEventListener('click', (e) => {
+      if (e.target === formatInspectorModal) {
+        formatInspectorModal.hidden = true;
+      }
+    });
+  }
 
   // =========================================================================
   // Download Form Submission
@@ -462,6 +577,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const isCookieFile = cookiesBrowserSelect.value === 'file';
 
+    const rawStart = parseInt(rangeStart.value, 10);
+    const rawEnd = parseInt(rangeEnd.value, 10);
+
     const payload = {
       urls: urlInput.value.trim(),
       format: currentFormat,
@@ -473,9 +591,10 @@ document.addEventListener('DOMContentLoaded', () => {
       cookies_browser: isCookieFile ? null : (cookiesBrowserSelect.value || null),
       cookie_file: isCookieFile ? (cookieFileInput.value.trim() || null) : null,
       referer: (refererInput && refererInput.value.trim()) ? refererInput.value.trim() : null,
+      browser_mode: snifferModeSelect ? snifferModeSelect.value : 'auto',
       series_scope: (!seriesPanel.hidden && detectedSeriesPattern) ? selectedScope : null,
-      range_start: (!seriesPanel.hidden && selectedScope === 'range') ? parseInt(rangeStart.value, 10) : null,
-      range_end: (!seriesPanel.hidden && selectedScope === 'range') ? parseInt(rangeEnd.value, 10) : null
+      range_start: (!seriesPanel.hidden && selectedScope === 'range' && !Number.isNaN(rawStart)) ? rawStart : null,
+      range_end: (!seriesPanel.hidden && selectedScope === 'range' && !Number.isNaN(rawEnd)) ? rawEnd : null
     };
 
     try {
@@ -509,7 +628,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   async function fetchStats() {
     try {
-      const res = await fetch('/api/stats');
+      const res = await fetch(appendOutputDirParam('/api/stats'));
       if (!res.ok) throw new Error('Telemetry offline');
       const data = await res.json();
 
@@ -527,10 +646,13 @@ document.addEventListener('DOMContentLoaded', () => {
         : 'clean cache';
 
       engineStatusChip.className = 'status-chip';
+      const ind = engineStatusChip.querySelector('.status-indicator');
+      if (ind) ind.className = 'status-indicator online';
       engineStatusText.textContent = 'engine online';
     } catch {
       engineStatusText.textContent = 'offline';
-      engineStatusChip.querySelector('.status-indicator').className = 'status-indicator offline';
+      const ind = engineStatusChip.querySelector('.status-indicator');
+      if (ind) ind.className = 'status-indicator offline';
     }
   }
 
@@ -545,12 +667,42 @@ document.addEventListener('DOMContentLoaded', () => {
       const data = await res.json();
       const tasks = data.tasks || [];
 
-      const active = tasks.filter(t => t.status === 'running' || t.status === 'queued');
+      const active = tasks.filter(t => t.status === 'running' || t.status === 'queued' || t.status === 'cancelling');
+      const recentFinished = tasks.filter(t => t.status !== 'running' && t.status !== 'queued' && t.status !== 'cancelling').slice(0, 5);
 
-      if (active.length > 0) {
+      let anyFinishedJustNow = false;
+      tasks.forEach(t => {
+        const isActive = (t.status === 'running' || t.status === 'queued' || t.status === 'cancelling');
+        if (isActive) {
+          knownActiveTasks.add(t.id);
+        } else if (knownActiveTasks.has(t.id)) {
+          knownActiveTasks.delete(t.id);
+          anyFinishedJustNow = true;
+          const summary = t.summary || {};
+          if (t.status === 'completed') {
+            showToast(`Task ${t.id} completed (${summary.successful || 1} downloaded)`, 'ok');
+          } else if (t.status === 'partial') {
+            const fragNote = summary.partial_fragments ? ` (${summary.partial_fragments} incomplete stream)` : '';
+            showToast(`Task ${t.id} finished with issues${fragNote}`, 'bad');
+          } else if (t.status === 'cancelled') {
+            showToast(`Task ${t.id} cancelled`, 'normal');
+          } else {
+            const firstErr = (t.results && t.results[0] && t.results[0].message) || t.error || 'Download failed';
+            showToast(`Task ${t.id} failed: ${String(firstErr).slice(0, 120)}`, 'bad');
+          }
+        }
+      });
+
+      if (anyFinishedJustNow) {
+        fetchLibrary();
+        fetchStats();
+      }
+
+      const displayTasks = [...active, ...recentFinished];
+      if (displayTasks.length > 0) {
         queueSection.hidden = false;
-        queueCountBadge.textContent = `${active.length} active`;
-        renderQueue(active);
+        queueCountBadge.textContent = active.length > 0 ? `${active.length} active` : `${recentFinished.length} recent`;
+        renderQueue(displayTasks);
       } else {
         queueSection.hidden = true;
       }
@@ -559,27 +711,68 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
-  function renderQueue(activeTasks) {
+  function renderQueue(tasksList) {
     queueList.innerHTML = '';
-    activeTasks.forEach(task => {
+    tasksList.forEach(task => {
       const completed = task.completed_count || 0;
       const total = (task.urls && task.urls.length) ? task.urls.length : 1;
-      const pct = Math.min(1, completed / total);
+      const isActive = (task.status === 'running' || task.status === 'queued' || task.status === 'cancelling');
+
+      let pct = Math.min(1, completed / total);
+      let statusLabel = `${task.status} (${completed}/${total})`;
+      if (isActive && task.progress && typeof task.progress.percent === 'number') {
+        const itemPct = task.progress.percent / 100.0;
+        pct = Math.min(1, (completed + itemPct) / total);
+        const fragInfo = (task.progress.fragment_index && task.progress.fragment_count)
+          ? ` · frag ${task.progress.fragment_index}/${task.progress.fragment_count}`
+          : '';
+        statusLabel = `${task.status} (${Math.round(pct * 100)}%${fragInfo})`;
+      }
+
+      const chipClass = task.status === 'completed'
+        ? 'chip-ok'
+        : (task.status === 'failed' || task.status === 'partial')
+          ? 'chip-bad'
+          : (task.status === 'running' ? 'chip-cool' : 'chip-neutral');
+
+      let detailMsg = '';
+      if (!isActive && task.status !== 'completed') {
+        const failRes = (task.results || []).find(r => !r.success && r.message);
+        detailMsg = (failRes && failRes.message) || task.error || '';
+      }
 
       const item = document.createElement('div');
       item.className = 'queue-item';
       item.innerHTML = `
         <div class="queue-item-header">
-          <span class="queue-target">${escapeHtml(task.urls[0] || 'Task ' + task.id)}</span>
-          <span class="chip ${task.status === 'running' ? 'chip-cool' : 'chip-neutral'}">
-            ${task.status} (${completed}/${total})
-          </span>
+          <span class="queue-target">${escapeHtml((task.urls && task.urls[0]) || 'Task ' + task.id)}</span>
+          <div class="table-actions">
+            <span class="chip ${chipClass}">
+              ${escapeHtml(statusLabel)}
+            </span>
+            ${isActive ? `<button type="button" class="btn btn-ghost btn-xs cancel-task-btn" data-task-id="${escapeHtml(task.id)}">Stop</button>` : ''}
+          </div>
         </div>
         <div class="progress-track">
           <div class="progress-fill" style="--progress: ${pct};"></div>
         </div>
+        ${detailMsg ? `<div class="telemetry-meta" style="margin-top: 4px;">${escapeHtml(detailMsg.slice(0, 220))}</div>` : ''}
       `;
       queueList.appendChild(item);
+    });
+
+    queueList.querySelectorAll('.cancel-task-btn').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const tid = btn.getAttribute('data-task-id');
+        btn.disabled = true;
+        try {
+          await fetch(`/api/tasks/${encodeURIComponent(tid)}/cancel`, { method: 'POST' });
+          showToast(`Stopping task ${tid}…`, 'normal');
+          fetchTasks();
+        } catch (err) {
+          showToast('Cancel failed: ' + err.message, 'bad');
+        }
+      });
     });
   }
 
@@ -631,6 +824,7 @@ document.addEventListener('DOMContentLoaded', () => {
       if (activeLibraryFilter !== 'all') params.append('filter_type', activeLibraryFilter);
       if (query) params.append('search', query);
       if ([...params].length) url += '?' + params.toString();
+      url = appendOutputDirParam(url);
 
       const res = await fetch(url);
       if (!res.ok) throw new Error('Library read error');
@@ -676,10 +870,10 @@ document.addEventListener('DOMContentLoaded', () => {
         <td class="measured">${escapeHtml(formatDate(file.modified_at))}</td>
         <td class="cell-align-right">
           <div class="table-actions">
-            <button type="button" class="btn btn-outline btn-xs play-file-btn" data-path="${escapeHtml(file.relative_path)}" data-type="${file.type}" data-name="${escapeHtml(file.name)}" data-size="${escapeHtml(file.size_formatted)}">
+            <button type="button" class="btn btn-outline btn-xs play-file-btn" data-path="${escapeHtml(file.relative_path)}" data-type="${escapeHtml(file.type)}" data-ext="${escapeHtml(file.extension || '')}" data-name="${escapeHtml(file.name)}" data-size="${escapeHtml(file.size_formatted)}">
               ▶ Play
             </button>
-            <a href="${file.stream_url}" class="btn btn-ghost btn-xs" download title="Direct stream download">
+            <a href="${escapeHtml(file.stream_url)}" class="btn btn-ghost btn-xs" download title="Direct stream download">
               Download
             </a>
             <button type="button" class="btn btn-ghost btn-xs delete-file-btn" data-path="${escapeHtml(file.relative_path)}" data-name="${escapeHtml(file.name)}" title="Delete file">
@@ -697,6 +891,7 @@ document.addEventListener('DOMContentLoaded', () => {
         openPlayerModal({
           name: btn.getAttribute('data-name'),
           type: btn.getAttribute('data-type'),
+          ext: btn.getAttribute('data-ext'),
           relativePath: btn.getAttribute('data-path'),
           size: btn.getAttribute('data-size')
         });
@@ -710,7 +905,8 @@ document.addEventListener('DOMContentLoaded', () => {
         const fileName = btn.getAttribute('data-name');
         if (confirm(`Permanently delete "${fileName}"?`)) {
           try {
-            const res = await fetch(`/api/downloads/${encodeURIComponent(filePath)}`, {
+            const delUrl = appendOutputDirParam(`/api/downloads/${encodeURIComponent(filePath)}`);
+            const res = await fetch(delUrl, {
               method: 'DELETE'
             });
             const data = await res.json();
@@ -733,20 +929,28 @@ document.addEventListener('DOMContentLoaded', () => {
     playerModalTitle.textContent = file.name;
     playerFileMeta.textContent = `${file.type.toUpperCase()} · ${file.size}`;
     const encodedPath = file.relativePath.split('/').map(encodeURIComponent).join('/');
-    const streamUrl = `/api/stream/${encodedPath}`;
+    const streamUrl = appendOutputDirParam(`/api/stream/${encodedPath}`);
     playerDirectLink.href = streamUrl;
+    const ext = (file.ext || '').toLowerCase();
+    const mime = file.type === 'audio'
+      ? 'audio/mpeg'
+      : ext === '.webm'
+        ? 'video/webm'
+        : ext === '.mkv'
+          ? 'video/x-matroska'
+          : 'video/mp4';
 
     if (file.type === 'audio') {
       playerModalBody.innerHTML = `
         <audio controls autoplay style="width: 100%;">
-          <source src="${streamUrl}" type="audio/mpeg">
+          <source src="${escapeHtml(streamUrl)}" type="${escapeHtml(mime)}">
           Your browser does not support audio playback.
         </audio>
       `;
     } else {
       playerModalBody.innerHTML = `
         <video controls autoplay style="width: 100%; max-height: 55vh; background: #000;">
-          <source src="${streamUrl}" type="video/mp4">
+          <source src="${escapeHtml(streamUrl)}" type="${escapeHtml(mime)}">
           Your browser does not support video playback.
         </video>
       `;
@@ -814,7 +1018,7 @@ document.addEventListener('DOMContentLoaded', () => {
   cleanupBtn.addEventListener('click', async () => {
     try {
       cleanupBtn.disabled = true;
-      const res = await fetch('/api/cleanup', { method: 'POST' });
+      const res = await fetch(appendOutputDirParam('/api/cleanup'), { method: 'POST' });
       const data = await res.json();
       if (res.ok) {
         showToast(data.message || 'Cache cleaned', 'ok');
@@ -905,7 +1109,7 @@ document.addEventListener('DOMContentLoaded', () => {
       cookiesBrowserSelect.innerHTML = '';
       const noneOpt = document.createElement('option');
       noneOpt.value = '';
-      noneOpt.textContent = 'None (anonymous / public content)';
+      noneOpt.textContent = 'None (No Browser Cookies)';
       cookiesBrowserSelect.appendChild(noneOpt);
 
       for (const b of browsers) {
@@ -923,6 +1127,7 @@ document.addEventListener('DOMContentLoaded', () => {
       if ([...cookiesBrowserSelect.options].some((o) => o.value === currentVal)) {
         cookiesBrowserSelect.value = currentVal;
       }
+      updateBrowserActionVisibility();
     } catch {
       // ignore if offline
     }

@@ -60,11 +60,22 @@ from cleanup_downloads import (
 )
 
 try:
-    from series_detector import detect_episode_pattern, probe_series_range, EpisodePattern
+    from series_detector import detect_episode_pattern, detect_series_from_page, probe_series_range, EpisodePattern
 except ImportError:
     detect_episode_pattern = None
+    detect_series_from_page = None
     probe_series_range = None
     EpisodePattern = None
+
+
+def _get_header_ci(headers: Optional[Dict[str, str]], name: str) -> Optional[str]:
+    if not headers:
+        return None
+    target = name.lower()
+    for k, v in headers.items():
+        if k.lower() == target:
+            return v
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -242,8 +253,10 @@ class ConsoleRedirector:
                 pass
 
     def __getattr__(self, name):
-        if self.original_stream:
+        if self.original_stream is not None:
             return getattr(self.original_stream, name)
+        if name == "encoding":
+            return "utf-8"
         raise AttributeError(name)
 
 
@@ -277,25 +290,60 @@ class ThumbnailLoaderThread(QThread):
 
 
 class UrlMetadataThread(QThread):
-    """Background worker that queries yt-dlp metadata for single video preview."""
+    """Background worker that identifies title, thumbnail, stream, and series pages for any URL."""
     metadata_ready = pyqtSignal(int, dict)
+    series_detected = pyqtSignal(int, object)
 
-    def __init__(self, url: str, request_id: int = 0):
+    def __init__(
+        self,
+        url: str,
+        request_id: int = 0,
+        cookie_file: Optional[str] = None,
+        cookies_from_browser: Optional[str] = None,
+        referer: Optional[str] = None,
+        check_series: bool = False,
+    ):
         super().__init__()
         self.url = url
         self.request_id = request_id
+        self.cookie_file = cookie_file
+        self.cookies_from_browser = cookies_from_browser
+        self.referer = referer
+        self.check_series = check_series
 
     def run(self):
         if self.isInterruptionRequested():
             return
         try:
-            content_type, info = download.get_url_info(self.url)
-            if self.isInterruptionRequested():
-                return
-            if isinstance(info, dict) and info:
-                payload = dict(info)
-                payload.setdefault("_resolved_content_type", content_type)
-                self.metadata_ready.emit(self.request_id, payload)
+            cookie_opts = {}
+            if self.cookie_file and os.path.isfile(self.cookie_file):
+                cookie_opts["cookiefile"] = self.cookie_file
+            elif self.cookies_from_browser:
+                cookie_opts["cookiesfrombrowser"] = (self.cookies_from_browser,)
+            extra_opts = {"referer": self.referer} if self.referer else None
+
+            meta_fn = getattr(download, "identify_url_metadata", None)
+            if callable(meta_fn):
+                meta = meta_fn(self.url, cookie_opts=cookie_opts or None, extra_opts=extra_opts)
+                if self.isInterruptionRequested():
+                    return
+                if isinstance(meta, dict) and meta.get("success"):
+                    payload = dict(meta)
+                    payload.setdefault("_resolved_content_type", meta.get("content_type") or "video")
+                    self.metadata_ready.emit(self.request_id, payload)
+            else:
+                content_type, info = download.get_url_info(self.url, cookie_opts or None, extra_opts)
+                if self.isInterruptionRequested():
+                    return
+                if isinstance(info, dict) and info:
+                    payload = dict(info)
+                    payload.setdefault("_resolved_content_type", content_type)
+                    self.metadata_ready.emit(self.request_id, payload)
+
+            if self.check_series and detect_series_from_page and not self.isInterruptionRequested():
+                pat = detect_series_from_page(self.url)
+                if pat and not self.isInterruptionRequested():
+                    self.series_detected.emit(self.request_id, pat)
         except Exception:
             pass
 
@@ -391,7 +439,8 @@ class DownloadWorkerThread(QThread):
         cookies_from_browser: Optional[str] = None,
         cookie_file: Optional[str] = None,
         referer: Optional[str] = None,
-        embed_subtitles: bool = True
+        embed_subtitles: bool = True,
+        browser_mode: str = "auto",
     ):
         super().__init__()
         self.urls = urls
@@ -402,8 +451,9 @@ class DownloadWorkerThread(QThread):
         self.custom_headers = custom_headers or {}
         self.cookies_from_browser = cookies_from_browser
         self.cookie_file = cookie_file
-        self.referer = referer or self.custom_headers.get('Referer')
+        self.referer = referer or _get_header_ci(self.custom_headers, 'Referer')
         self.embed_subtitles = embed_subtitles
+        self.browser_mode = browser_mode or "auto"
         self.cancel_event = threading.Event()
         self._is_cancelled = False
 
@@ -426,17 +476,26 @@ class DownloadWorkerThread(QThread):
         effective_cookies_from_browser = self.cookies_from_browser
 
         if self.cookies_from_browser and not self.cookie_file:
-            self.status_signal.emit(f"Closing {self.cookies_from_browser.title()} & caching session cookies...")
+            self.status_signal.emit(f"Caching session cookies from {self.cookies_from_browser.title()}...")
             try:
                 from download import extract_and_export_browser_cookies
                 temp_cookie_file = extract_and_export_browser_cookies(self.cookies_from_browser)
                 if temp_cookie_file:
                     effective_cookie_file = temp_cookie_file
-                    effective_cookies_from_browser = None
             except Exception:
                 pass
+            effective_cookies_from_browser = None
 
+        prefetcher = None
         try:
+            first_u = self.urls[0][0] if isinstance(self.urls[0], tuple) else self.urls[0]
+            first_domain = (urlparse(first_u).netloc or '').split(':')[0].lower()
+            is_native_batch = any(d in first_domain for d in (
+                'youtube.com', 'youtu.be', 'vimeo.com', 'twitch.tv',
+                'twitter.com', 'x.com', 'tiktok.com', 'instagram.com', 'soundcloud.com'
+            ))
+            effective_workers = min(self.max_workers, 2) if (len(self.urls) > 3 and not is_native_batch) else self.max_workers
+
             def _worker(index: int, item):
                 if self.cancel_event.is_set():
                     u_str = item[0] if isinstance(item, tuple) else item
@@ -444,8 +503,7 @@ class DownloadWorkerThread(QThread):
 
                 if isinstance(item, tuple):
                     single_url, subfolder = item
-                    clean_sub = sanitize_folder_name(subfolder) if subfolder else None
-                    out_path = os.path.join(self.output_dir, clean_sub) if clean_sub else self.output_dir
+                    out_path = os.path.join(self.output_dir, subfolder) if subfolder else self.output_dir
                 else:
                     single_url = item
                     out_path = self.output_dir
@@ -473,52 +531,73 @@ class DownloadWorkerThread(QThread):
                         cookie_file=effective_cookie_file,
                         referer=self.referer,
                         custom_headers=self.custom_headers,
-                        max_workers=self.max_workers,
+                        max_workers=effective_workers,
                         embed_subtitles=self.embed_subtitles,
                         progress_callback=_telemetry_hook,
-                        cancel_event=self.cancel_event
+                        cancel_event=self.cancel_event,
+                        browser_mode=self.browser_mode,
                     )
                 except Exception as exc:
                     return {"url": single_url, "success": False, "message": f"Error: {exc}"}
 
-            first_u = self.urls[0][0] if isinstance(self.urls[0], tuple) else self.urls[0]
-            first_domain = (urlparse(first_u).netloc or '').split(':')[0].lower()
-            is_native_batch = any(d in first_domain for d in (
-                'youtube.com', 'youtu.be', 'vimeo.com', 'twitch.tv',
-                'twitter.com', 'x.com', 'tiktok.com', 'instagram.com', 'soundcloud.com'
-            ))
-            effective_workers = min(self.max_workers, 2) if (len(self.urls) > 3 and not is_native_batch) else self.max_workers
+            try:
+                from download import StreamPrefetcher, is_sniffer_available
+                if len(self.urls) > 1 and is_sniffer_available() and not is_native_batch:
+                    prefetcher = StreamPrefetcher(
+                        self.urls,
+                        max_workers=effective_workers,
+                        buffer_size=2,
+                        browser_mode=self.browser_mode,
+                    )
+                    prefetcher.start()
+            except Exception:
+                prefetcher = None
 
-            with ThreadPoolExecutor(max_workers=effective_workers) as executor:
+            executor = ThreadPoolExecutor(max_workers=effective_workers)
+            try:
                 future_to_url = {}
                 for i, u in enumerate(self.urls):
                     if self.cancel_event.is_set():
                         break
                     if i > 0 and len(self.urls) > 1:
-                        time.sleep(1.5 if (len(self.urls) > 3 and not is_native_batch) else 0.35)
+                        delay = 1.5 if (len(self.urls) > 3 and not is_native_batch) else 0.35
+                        if self.cancel_event.wait(delay):
+                            break
                     fut = executor.submit(_worker, i, u)
                     future_to_url[fut] = (u[0] if isinstance(u, tuple) else u)
 
                 completed_count = 0
                 for future in as_completed(future_to_url):
+                    if self.cancel_event.is_set():
+                        break
                     res = future.result()
                     results.append(res)
                     completed_count += 1
                     self.progress_signal.emit(completed_count, total)
                     self.status_signal.emit(f"Completed {completed_count}/{total}")
-                    if self.cancel_event.is_set():
-                        break
+            finally:
+                if self.cancel_event.is_set():
+                    executor.shutdown(wait=False, cancel_futures=True)
+                else:
+                    executor.shutdown(wait=True)
 
             successful = sum(1 for r in results if r.get("success"))
+            partial_frags = sum(
+                1 for r in results
+                if isinstance(r.get("fragments"), dict) and r["fragments"].get("skipped")
+            )
             failed = len(results) - successful
             self.finished_signal.emit({
                 "total": total,
                 "successful": successful,
                 "failed": failed,
+                "partial_fragments": partial_frags,
                 "cancelled": self.cancel_event.is_set(),
                 "results": results
             })
         finally:
+            if prefetcher:
+                prefetcher.stop()
             if temp_cookie_file and os.path.exists(temp_cookie_file):
                 try:
                     os.remove(temp_cookie_file)
@@ -531,13 +610,30 @@ class FormatInspectorThread(QThread):
     formats_ready = pyqtSignal(str, list, str)  # url, formats, error_msg
     finished_signal = pyqtSignal()
 
-    def __init__(self, url: str):
+    def __init__(
+        self,
+        url: str,
+        cookie_file: Optional[str] = None,
+        cookies_from_browser: Optional[str] = None,
+        referer: Optional[str] = None,
+        custom_headers: Optional[Dict[str, str]] = None,
+    ):
         super().__init__()
         self.url = url
+        self.cookie_file = cookie_file
+        self.cookies_from_browser = cookies_from_browser
+        self.referer = referer
+        self.custom_headers = custom_headers
 
     def run(self):
         try:
-            formats = get_available_formats(self.url)
+            formats = get_available_formats(
+                self.url,
+                cookie_file=self.cookie_file,
+                cookies_from_browser=self.cookies_from_browser,
+                referer=self.referer,
+                custom_headers=self.custom_headers,
+            )
             self.formats_ready.emit(self.url, formats or [], "")
         except Exception as exc:
             self.formats_ready.emit(self.url, [], str(exc))
@@ -817,7 +913,12 @@ class MediaPreviewCard(QFrame):
         req_id = self._thumb_req_id
         if thumbnail_url:
             if self.thumbnail_thread and self.thumbnail_thread.isRunning():
-                self.thumbnail_thread.requestInterruption()
+                old_t = self.thumbnail_thread
+                old_t.requestInterruption()
+                if not hasattr(self, "_retired_thumb_threads"):
+                    self._retired_thumb_threads = []
+                self._retired_thumb_threads.append(old_t)
+                old_t.finished.connect(lambda t=old_t: self._retired_thumb_threads.remove(t) if t in self._retired_thumb_threads else None)
             self.thumbnail_thread = ThumbnailLoaderThread(thumbnail_url, request_id=req_id)
             self.thumbnail_thread.pixmap_loaded.connect(self._on_pixmap_loaded)
             self.thumbnail_thread.start()
@@ -1077,6 +1178,14 @@ class MainWindow(QMainWindow):
         self.metadata_thread: Optional[UrlMetadataThread] = None
         self.inspector_thread: Optional[FormatInspectorThread] = None
         self.env_thread: Optional[EnvCheckThread] = None
+        self._retired_threads: List[QThread] = []
+        self._active_item_progress: Dict[int, float] = {}
+        self._pending_probe_url: Optional[str] = None
+        self._pending_meta_url: Optional[str] = None
+        self._debounce_timer = QTimer(self)
+        self._debounce_timer.setSingleShot(True)
+        self._debounce_timer.setInterval(450)
+        self._debounce_timer.timeout.connect(self._flush_debounced_url_tasks)
 
         self.current_pattern: Optional[object] = None
         self.probed_range: Optional[Tuple[int, int]] = None
@@ -1388,7 +1497,7 @@ class MainWindow(QMainWindow):
         cookie_select_row = QHBoxLayout()
         cookie_select_row.setSpacing(6)
         self.cookies_combo = QComboBox()
-        self.cookies_combo.addItem("Cookies: None (Default)", None)
+        self.cookies_combo.addItem("Cookies: None (No Browser)", None)
         try:
             from browser_launcher import detect_installed_browsers
             for b_info in detect_installed_browsers():
@@ -1407,6 +1516,13 @@ class MainWindow(QMainWindow):
         cookie_select_row.addWidget(self.cookies_combo, stretch=3)
         cookie_select_row.addWidget(self.open_browser_btn, stretch=2)
         auth_layout.addLayout(cookie_select_row)
+
+        self.sniffer_mode_combo = QComboBox()
+        self.sniffer_mode_combo.setToolTip("Choose how streaming sites are extracted when direct yt-dlp extractors do not apply")
+        self.sniffer_mode_combo.addItem("Extractor: Auto (HTTP + Headless)", "auto")
+        self.sniffer_mode_combo.addItem("Extractor: No Browser (HTTP Only)", "http_only")
+        self.sniffer_mode_combo.addItem("Extractor: Visible Browser", "visible")
+        auth_layout.addWidget(self.sniffer_mode_combo)
 
         self.cookie_file_row = QHBoxLayout()
         self.cookie_file_row.setSpacing(6)
@@ -1548,6 +1664,7 @@ class MainWindow(QMainWindow):
         self.terminal_console.setReadOnly(True)
         self.terminal_console.setObjectName("terminalConsole")
         self.terminal_console.setFont(QFont("Cascadia Mono", 9))
+        self.terminal_console.document().setMaximumBlockCount(3000)
         console_tab_layout.addWidget(self.terminal_console)
 
         # Tab 2: Downloads Library
@@ -1645,7 +1762,7 @@ class MainWindow(QMainWindow):
         if os.path.isdir(out_dir):
             for root, _dirs, files in os.walk(out_dir):
                 for name in files:
-                    if not name.endswith(MEDIA_EXTENSIONS) or INTERMEDIATE_STREAM.search(name):
+                    if not name.lower().endswith(MEDIA_EXTENSIONS) or INTERMEDIATE_STREAM.search(name):
                         continue
                     full_path = os.path.join(root, name)
                     try:
@@ -1760,8 +1877,30 @@ class MainWindow(QMainWindow):
         if file_path:
             self.cookie_file_input.setText(os.path.normpath(file_path))
 
+    def _retire_thread(self, thread_obj: Optional[QThread]) -> None:
+        """Keep a reference to an interrupted QThread until it finishes so PyQt6 never crashes."""
+        if thread_obj and thread_obj.isRunning():
+            thread_obj.requestInterruption()
+            self._retired_threads.append(thread_obj)
+            thread_obj.finished.connect(
+                lambda t=thread_obj: self._retired_threads.remove(t) if t in self._retired_threads else None
+            )
+
+    def _flush_debounced_url_tasks(self):
+        if self._pending_probe_url and self.current_pattern:
+            self._pending_probe_url = None
+            self.trigger_series_probe()
+        elif self._pending_meta_url:
+            u = self._pending_meta_url
+            self._pending_meta_url = None
+            self._start_metadata_fetch(u)
+
     def on_url_text_changed(self):
         self._meta_req_id += 1
+        self._pending_probe_url = None
+        self._pending_meta_url = None
+        self._debounce_timer.stop()
+
         text = self.url_text_edit.toPlainText().strip()
         if not text:
             self.url_counter_label.setText("0 URLs detected")
@@ -1777,8 +1916,9 @@ class MainWindow(QMainWindow):
             if curl_url:
                 self.url_counter_label.setText("DevTools cURL command detected")
                 self.url_counter_label.setStyleSheet(f"color: {PALETTE['cool']}; font-weight: 700;")
-                if 'Referer' in headers and not self.referer_input.text():
-                    self.referer_input.setText(headers['Referer'])
+                ref_val = _get_header_ci(headers, 'Referer')
+                if ref_val and not self.referer_input.text():
+                    self.referer_input.setText(ref_val)
                 self.series_group.setVisible(False)
                 self.probe_btn.setVisible(False)
 
@@ -1790,7 +1930,7 @@ class MainWindow(QMainWindow):
                     info="CURL STREAM",
                     quality="CUSTOM HEADERS",
                     stream_url=curl_url,
-                    items=[f"Target: {curl_url[:52]}...", f"Referer: {headers.get('Referer', 'None')}"]
+                    items=[f"Target: {curl_url[:52]}...", f"Referer: {ref_val or 'None'}"]
                 )
                 return
 
@@ -1833,7 +1973,8 @@ class MainWindow(QMainWindow):
                         stream_url=single_url if (".m3u8" in single_url or ".mpd" in single_url) else None,
                         items=[f"Episode {pattern.current_episode}"]
                     )
-                    self.trigger_series_probe()
+                    self._pending_probe_url = single_url
+                    self._debounce_timer.start()
                     return
 
             if ".m3u8" in single_url or ".mpd" in single_url:
@@ -1867,7 +2008,8 @@ class MainWindow(QMainWindow):
                     stream_url=None,
                     items=["Dynamic Video Stream", "Original Audio Stream"]
                 )
-                self._start_metadata_fetch(single_url)
+                self._pending_meta_url = single_url
+                self._debounce_timer.start()
                 return
 
             self.series_group.setVisible(False)
@@ -1882,7 +2024,8 @@ class MainWindow(QMainWindow):
                 stream_url=None,
                 items=[single_url]
             )
-            self._start_metadata_fetch(single_url)
+            self._pending_meta_url = single_url
+            self._debounce_timer.start()
             return
 
         if count > 1:
@@ -1907,11 +2050,37 @@ class MainWindow(QMainWindow):
 
     def _start_metadata_fetch(self, url: str):
         req_id = self._meta_req_id
-        if self.metadata_thread and self.metadata_thread.isRunning():
-            self.metadata_thread.requestInterruption()
-        self.metadata_thread = UrlMetadataThread(url, request_id=req_id)
+        self._retire_thread(self.metadata_thread)
+        cookie_sel = self.cookies_combo.currentData() if hasattr(self, "cookies_combo") else None
+        c_file = (self.cookie_file_input.text().strip() or None) if cookie_sel == "file" else None
+        c_browser = cookie_sel if (cookie_sel and cookie_sel != "file") else None
+        ref_val = self.referer_input.text().strip() or None
+        self.metadata_thread = UrlMetadataThread(
+            url,
+            request_id=req_id,
+            cookie_file=c_file,
+            cookies_from_browser=c_browser,
+            referer=ref_val,
+            check_series=True,
+        )
         self.metadata_thread.metadata_ready.connect(self._on_metadata_ready)
+        self.metadata_thread.series_detected.connect(self._on_series_detected_from_page)
         self.metadata_thread.start()
+
+    def _on_series_detected_from_page(self, request_id: int, pattern):
+        """Reveal series controls when a series landing page is identified in background."""
+        if request_id != self._meta_req_id or not pattern:
+            return
+        self.current_pattern = pattern
+        self.probe_btn.setVisible(True)
+        self.series_group.setVisible(True)
+        self.series_info_label.setText(
+            f"Detected Series: {pattern.series_title} (Current Episode: {pattern.current_episode})"
+        )
+        self.radio_single_ep.setText(f"Single Episode (Ep {pattern.current_episode})")
+        self.spin_range_start.setValue(1)
+        self.spin_range_end.setValue(pattern.current_episode)
+        self.trigger_series_probe()
 
     def _on_metadata_ready(self, request_id: int, info: dict):
         """Update preview card when background metadata retrieval completes."""
@@ -1945,8 +2114,7 @@ class MainWindow(QMainWindow):
             return
         self.probe_btn.setEnabled(False)
         self.probe_btn.setText("Probing...")
-        if self.probe_thread and self.probe_thread.isRunning():
-            self.probe_thread.requestInterruption()
+        self._retire_thread(self.probe_thread)
         self.probe_thread = SeriesProbeThread(self.current_pattern)
         self.probe_thread.probe_finished.connect(self.on_probe_finished)
         self.probe_thread.probe_status.connect(lambda s: self.status_label.setText(s))
@@ -2163,8 +2331,8 @@ class MainWindow(QMainWindow):
         clipboard = QApplication.clipboard()
         text = clipboard.text()
         if text:
+            # setText emits textChanged -> on_url_text_changed automatically
             self.url_text_edit.setText(text)
-            self.on_url_text_changed()
 
     def browse_folder(self):
         current = self.location_input.text().strip() or os.getcwd()
@@ -2242,19 +2410,25 @@ class MainWindow(QMainWindow):
 
         target_items = []
         target_series_folder = None
+        use_subfolders = self.chk_series_subfolder.isChecked()
         if self.series_group.isVisible() and self.current_pattern and len(target_urls) == 1:
             pattern = self.current_pattern
             multi = self.multi_season_series
 
             if self.radio_all_seasons.isChecked() and multi:
                 target_series_folder = multi.main_title
-                target_items = multi.get_all_episodes()
+                raw_eps = multi.get_all_episodes()
+                target_items = raw_eps if use_subfolders else [u for u, _sub in raw_eps]
                 print(f"\nMulti-Season Mode: Queued {len(target_items)} episodes across {len(multi.seasons)} seasons for '{multi.main_title}'")
             elif self.radio_all_eps.isChecked() and self.probed_range:
                 min_ep, max_ep = self.probed_range
                 curr_s = multi.get_current_season() if multi else None
                 curr_s_folder = curr_s.season_title if curr_s else (f"Season {pattern.season_number}" if pattern.season_number else "")
-                target_items = [(pattern.format_url(ep), curr_s_folder) for ep in range(min_ep, max_ep + 1)]
+                target_items = (
+                    [(pattern.format_url(ep), curr_s_folder) for ep in range(min_ep, max_ep + 1)]
+                    if use_subfolders else
+                    [pattern.format_url(ep) for ep in range(min_ep, max_ep + 1)]
+                )
                 target_series_folder = pattern.main_series_title or pattern.series_title
                 print(f"\nSeason Mode: Queued {len(target_items)} episodes (Ep {min_ep} to {max_ep}) from '{pattern.series_title}'")
             elif self.radio_custom_range.isChecked():
@@ -2264,10 +2438,14 @@ class MainWindow(QMainWindow):
                     start_ep, end_ep = end_ep, start_ep
                 curr_s = multi.get_current_season() if multi else None
                 curr_s_folder = curr_s.season_title if curr_s else (f"Season {pattern.season_number}" if pattern.season_number else "")
-                target_items = [(pattern.format_url(ep), curr_s_folder) for ep in range(start_ep, end_ep + 1)]
+                target_items = (
+                    [(pattern.format_url(ep), curr_s_folder) for ep in range(start_ep, end_ep + 1)]
+                    if use_subfolders else
+                    [pattern.format_url(ep) for ep in range(start_ep, end_ep + 1)]
+                )
                 target_series_folder = pattern.main_series_title or pattern.series_title
                 print(f"\nCustom Range Mode: Queued {len(target_items)} episodes (Ep {start_ep} to {end_ep}) from '{pattern.series_title}'")
-            elif self.chk_series_subfolder.isChecked():
+            elif use_subfolders:
                 curr_s = multi.get_current_season() if multi else None
                 curr_s_folder = curr_s.season_title if curr_s else (f"Season {pattern.season_number}" if pattern.season_number else "")
                 target_items = [(target_urls[0], curr_s_folder)]
@@ -2279,7 +2457,7 @@ class MainWindow(QMainWindow):
 
         base_out_dir = self.location_input.text().strip() or self.default_output_dir
         base_out_dir = sanitize_path(base_out_dir)
-        if target_series_folder and self.chk_series_subfolder.isChecked():
+        if target_series_folder and use_subfolders:
             clean_series_name = sanitize_folder_name(target_series_folder)
             final_out_dir = sanitize_path(os.path.join(base_out_dir, clean_series_name))
             print(f"Series output folder: {final_out_dir}")
@@ -2306,9 +2484,12 @@ class MainWindow(QMainWindow):
         referer_val = self.referer_input.text().strip() or None
         embed_subs = self.chk_subtitles.isChecked() if not audio_only else False
 
+        browser_mode_val = self.sniffer_mode_combo.currentData() if hasattr(self, "sniffer_mode_combo") else "auto"
+
         self.start_btn.setEnabled(False)
         self.cancel_btn.setEnabled(True)
         self.progress_bar.setValue(0)
+        self._active_item_progress.clear()
         self.status_pill.setText("DOWNLOADING")
         self.status_pill.setStyleSheet(
             f"background-color: {PALETTE['cool_soft']}; color: {PALETTE['cool']}; border-color: {PALETTE['cool']};"
@@ -2325,7 +2506,8 @@ class MainWindow(QMainWindow):
             cookies_from_browser=cookies_browser,
             cookie_file=cookie_file,
             referer=referer_val,
-            embed_subtitles=embed_subs
+            embed_subtitles=embed_subs,
+            browser_mode=browser_mode_val,
         )
         self.worker_thread.progress_signal.connect(self.on_worker_progress)
         self.worker_thread.status_signal.connect(self.on_worker_status)
@@ -2376,6 +2558,7 @@ class MainWindow(QMainWindow):
             eta_str = format_eta_str(eta)
             size_str = format_size_str(dl, tot, frag_idx, frag_cnt)
 
+            self._active_item_progress[item_idx] = pct
             clean_name = os.path.basename(title) if title else f"Item {item_idx}"
             self.progress_card.set_progress(
                 pct=pct,
@@ -2386,11 +2569,12 @@ class MainWindow(QMainWindow):
                 current_item=item_idx,
                 total_items=total_items
             )
-            overall_pct = int(((item_idx - 1) / total_items) * 100 + (pct / total_items))
-            self.progress_bar.setValue(min(100, max(0, overall_pct)))
+            agg_pct = int(sum(self._active_item_progress.values()) / max(1, total_items))
+            self.progress_bar.setValue(min(100, max(0, agg_pct)))
             self.status_label.setText(f"[{item_idx}/{total_items}] {clean_name} ({pct:.1f}%) · {speed_str}")
 
         elif status == 'finished':
+            self._active_item_progress[item_idx] = 100.0
             clean_name = os.path.basename(title) if title else f"Item {item_idx}"
             self.progress_card.set_progress(
                 pct=100.0,
@@ -2404,7 +2588,8 @@ class MainWindow(QMainWindow):
 
     def on_worker_progress(self, current: int, total: int):
         pct = int((current / total) * 100) if total > 0 else 0
-        self.progress_bar.setValue(pct)
+        if pct > self.progress_bar.value():
+            self.progress_bar.setValue(pct)
 
     def on_worker_status(self, msg: str):
         self.status_label.setText(msg)
@@ -2422,11 +2607,24 @@ class MainWindow(QMainWindow):
         self.status_label.setText(f"Finished: {summary['successful']}/{summary['total']} downloaded.")
         self.refresh_library()
 
+        dest_loc = self.worker_thread.output_dir if self.worker_thread else self.location_input.text().strip()
+        partial_frags = summary.get("partial_fragments", 0)
+        frag_warn = f"\nIncomplete (missing fragments): {partial_frags} item(s)" if partial_frags else ""
+
         if summary.get("cancelled"):
             QMessageBox.information(
                 self,
                 "Download Cancelled",
-                f"Download stopped.\n\nCompleted: {summary['successful']} item(s)\nLocation: {self.location_input.text().strip()}"
+                f"Download stopped.\n\nCompleted: {summary['successful']} item(s)\nLocation: {dest_loc}"
+            )
+        elif summary.get("failed", 0) > 0 or partial_frags > 0:
+            QMessageBox.warning(
+                self,
+                "Downloads Finished with Issues",
+                f"Finished with warnings/errors.\n\n"
+                f"Successful: {summary['successful']} item(s)\n"
+                f"Failed: {summary['failed']} item(s){frag_warn}\n\n"
+                f"Location: {dest_loc}\nCheck the Execution Console for details."
             )
         else:
             QMessageBox.information(
@@ -2435,7 +2633,7 @@ class MainWindow(QMainWindow):
                 f"Finished downloading.\n\n"
                 f"Successful: {summary['successful']} item(s)\n"
                 f"Failed: {summary['failed']} item(s)\n\n"
-                f"Location: {self.location_input.text().strip()}"
+                f"Location: {dest_loc}"
             )
 
     def cancel_download(self):
@@ -2447,9 +2645,11 @@ class MainWindow(QMainWindow):
 
     def inspect_formats(self):
         text = self.url_text_edit.toPlainText().strip()
+        custom_headers = None
         if text.lower().startswith(('curl ', 'curl.exe ')):
-            url, _ = parse_curl_command(text)
+            url, curl_headers = parse_curl_command(text)
             urls = [url] if url else []
+            custom_headers = curl_headers or None
         else:
             urls = parse_multiple_urls(text, quiet=True)
 
@@ -2457,10 +2657,26 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "No URL", "Please enter a video URL to inspect formats.")
             return
 
+        cookie_selection = self.cookies_combo.currentData()
+        cookies_browser = None
+        cookie_file = None
+        if cookie_selection == "file":
+            cookie_file = self.cookie_file_input.text().strip() or None
+        elif cookie_selection:
+            cookies_browser = cookie_selection
+        referer_val = self.referer_input.text().strip() or _get_header_ci(custom_headers, "Referer")
+
         self.inspect_btn.setEnabled(False)
         self.inspect_btn.setText("Inspecting...")
         self.status_label.setText(f"Inspecting formats for {urls[0]}...")
-        self.inspector_thread = FormatInspectorThread(urls[0])
+        self._retire_thread(self.inspector_thread)
+        self.inspector_thread = FormatInspectorThread(
+            urls[0],
+            cookie_file=cookie_file,
+            cookies_from_browser=cookies_browser,
+            referer=referer_val,
+            custom_headers=custom_headers,
+        )
         self.inspector_thread.formats_ready.connect(self._on_formats_ready)
         self.inspector_thread.finished_signal.connect(self._on_format_inspect_done)
         self.inspector_thread.start()
@@ -2481,8 +2697,11 @@ class MainWindow(QMainWindow):
         self.status_label.setText("Format inspection finished.")
 
     def cleanup_temp_files(self):
+        if self.worker_thread and self.worker_thread.isRunning():
+            QMessageBox.warning(self, "Download Active", "Please stop or wait for active downloads before cleaning temp files.")
+            return
         out_dir = self.location_input.text().strip() or self.default_output_dir
-        cleaned, remaining = cleanup_incomplete_downloads(out_dir)
+        cleaned, remaining = cleanup_incomplete_downloads(out_dir, min_age_seconds=120.0)
         self.status_label.setText(f"Cleaned {cleaned} temp file(s).")
         self.refresh_library()
         QMessageBox.information(
@@ -2493,15 +2712,27 @@ class MainWindow(QMainWindow):
         )
 
     def closeEvent(self, event):
+        self._debounce_timer.stop()
         self.media_preview.stop_preview()
         if self.worker_thread and self.worker_thread.isRunning():
             self.worker_thread.cancel()
-        for t in (self.metadata_thread, self.probe_thread, self.env_thread, self.media_preview.thumbnail_thread):
+        for t in (
+            self.metadata_thread,
+            self.probe_thread,
+            self.inspector_thread,
+            self.env_thread,
+            self.media_preview.thumbnail_thread,
+            *self._retired_threads,
+        ):
             if t and t.isRunning():
                 t.requestInterruption()
                 t.wait(400)
         if self.worker_thread and self.worker_thread.isRunning():
-            self.worker_thread.wait(800)
+            self.worker_thread.wait(1500)
+        if sys.stdout is self.stdout_redirector:
+            sys.stdout = self.stdout_redirector.original_stream
+        if sys.stderr is self.stderr_redirector:
+            sys.stderr = self.stderr_redirector.original_stream
         super().closeEvent(event)
 
     # -----------------------------------------------------------------------

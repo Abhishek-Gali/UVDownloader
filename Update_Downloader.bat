@@ -8,7 +8,11 @@ echo  Universal Video Downloader - Self Updater
 echo =====================================================================
 echo.
 
-python download.py --update
+if exist "venv\Scripts\python.exe" (
+    "venv\Scripts\python.exe" download.py --update
+) else (
+    python download.py --update
+)
 
 if %ERRORLEVEL% NEQ 0 (
     echo.

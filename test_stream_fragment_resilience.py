@@ -222,6 +222,255 @@ class TestStreamFragmentResilienceAndTracking(unittest.TestCase):
         self.assertTrue(exists)
         self.assertEqual(mock_get.call_count, 2)
 
+    def test_stream_query_forwarder_supports_cdn_subdomains(self):
+        from yt_dlp import YoutubeDL
+        fake_ydl = YoutubeDL({'quiet': True})
+        seen_urls = []
+        fake_ydl.urlopen = lambda req: seen_urls.append(req.url if hasattr(req, 'url') else str(req)) or "OK"
+
+        master = "https://master.cdn.example.com/pl/abc?token=secret123"
+        download._attach_stream_query_forwarder(fake_ydl, master)
+
+        class _Req:
+            def __init__(self, u):
+                self.url = u
+
+        fake_ydl.urlopen(_Req("https://edge1.cdn.example.com/seg1.ts"))
+        fake_ydl.urlopen(_Req("https://edge1.cdn.example.com/seg2.ts?part=1"))
+        fake_ydl.urlopen(_Req("https://otherdomain.org/key"))
+
+        self.assertEqual(seen_urls, [
+            "https://edge1.cdn.example.com/seg1.ts?token=secret123",
+            "https://edge1.cdn.example.com/seg2.ts?part=1",
+            "https://otherdomain.org/key",
+        ])
+
+    def test_build_sniffed_ydl_opts_preserves_auth_headers_and_impersonation(self):
+        sniffed = {
+            "stream_url": "https://cdn.example.com/master.m3u8",
+            "referer": "https://player.example.com/",
+            "headers": {
+                "referer": "https://player.example.com/",
+                "origin": "https://player.example.com",
+                "authorization": "Bearer abc",
+                "x-stream-token": "xyz",
+                "host": "cdn.example.com",
+            },
+        }
+        with patch("download._get_impersonate_opts", return_value={"impersonate": "chrome"}):
+            opts = download._build_sniffed_ydl_opts(sniffed, custom_headers={"Referer": "https://override.example.com/"})
+        self.assertEqual(opts["http_headers"]["Referer"], "https://override.example.com/")
+        self.assertNotIn("referer", opts["http_headers"])
+        self.assertEqual(opts["http_headers"]["authorization"], "Bearer abc")
+        self.assertEqual(opts["http_headers"]["x-stream-token"], "xyz")
+        self.assertNotIn("host", opts["http_headers"])
+        self.assertIn("impersonate", opts)
+
+    def test_download_single_video_fails_when_fragments_skipped(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mock_ydl = MagicMock()
+            mock_ydl.__enter__.return_value = mock_ydl
+            mock_ydl.in_download_archive.return_value = False
+            mock_ydl.extract_info.return_value = {
+                "title": "Broken Stream",
+                "fragment_stats": {"total": 100, "received": 95, "skipped": [12, 13, 14, 15, 16]},
+            }
+            with patch("download.YoutubeDL", return_value=mock_ydl), \
+                 patch("download.get_url_info", return_value=("video", {"id": "abc", "title": "Broken Stream"})):
+                res = download.download_single_video(
+                    "https://cdn.example.com/master.m3u8",
+                    tmpdir,
+                    _auto_sniffed=True,
+                )
+            self.assertFalse(res["success"])
+            self.assertTrue(res.get("partial"))
+
+    def test_server_run_download_job_executes_without_urlparse_crash(self):
+        import tempfile
+        import server
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tid = "testjob1"
+            with server.tasks_lock:
+                server.tasks_store[tid] = {
+                    "id": tid,
+                    "status": "queued",
+                    "urls": ["https://example.com/ep-1"],
+                    "results": [],
+                    "completed_count": 0,
+                }
+            with patch("server.download_single_video", return_value={"url": "https://example.com/ep-1", "success": True, "count": 1}) as mock_dl:
+                server.run_download_job(
+                    task_id=tid,
+                    urls=[("https://example.com/ep-1", os.path.join("Show Name", "Season 1"))],
+                    target_dir=tmpdir,
+                    audio_only=False,
+                    max_resolution=1080,
+                    max_workers=2,
+                )
+            with server.tasks_lock:
+                st = server.tasks_store.pop(tid)
+            self.assertEqual(st["status"], "completed")
+            called_out = mock_dl.call_args.kwargs["output_path"]
+            self.assertTrue(called_out.endswith(os.path.join("Show Name", "Season 1")))
+
+    def test_soft_404_allows_word_terror(self):
+        import series_detector
+        html = "<html><head><title>Watch Terror Episode 1</title></head><body>ok</body></html>"
+        self.assertFalse(series_detector.is_soft_404_or_home(html, "https://example.com/terror-episode-1"))
+
+    def test_classify_stream_url_ignores_subdomain_sub_substring(self):
+        from stream_sniffer import _classify_stream_url
+        self.assertEqual(_classify_stream_url("https://sub2.cdn.example.com/hls/720p/index.m3u8"), 2)
+        self.assertEqual(_classify_stream_url("https://cdn.example.com/hls/audio_eng.m3u8"), 8)
+
+    def test_http_only_sniff_extracts_stream_without_playwright(self):
+        import stream_sniffer
+
+        class _FakeResp:
+            status_code = 200
+            url = "https://site.example.com/watch/ep-1"
+            headers = {"content-type": "text/html; charset=utf-8"}
+            text = (
+                '<html><head><title>Demo Show Episode 1 - Watch Online</title></head>'
+                '<body><script>window.player = {file: "https://cdn.example.com/hls/master.m3u8?token=abc"};</script></body></html>'
+            )
+            cookies = {}
+
+        with patch("curl_cffi.requests.get", return_value=_FakeResp()), \
+             patch("series_detector.resolve_doh_ip", return_value=None), \
+             patch("stream_sniffer.is_browser_sniffer_available", return_value=False):
+            res = stream_sniffer.sniff_stream(
+                "https://site.example.com/watch/ep-1",
+                browser_mode="http_only",
+            )
+        self.assertIsNotNone(res)
+        self.assertEqual(res["stream_url"], "https://cdn.example.com/hls/master.m3u8?token=abc")
+        self.assertIn("Demo Show Episode 1", res.get("title", ""))
+
+    def test_identify_url_metadata_direct_stream_and_og_fallback(self):
+        direct = download.identify_url_metadata("https://cdn.example.com/media/movie_1080p.m3u8")
+        self.assertTrue(direct["success"])
+        self.assertEqual(direct["content_type"], "stream")
+        self.assertIn("movie 1080p", direct["title"])
+
+        class _FakeMetaResp:
+            status_code = 200
+            text = (
+                '<html><head>'
+                '<meta property="og:title" content="Sample Series S01E01">'
+                '<meta property="og:image" content="/posters/s1.jpg">'
+                '</head><body></body></html>'
+            )
+
+        with patch("download.get_url_info", return_value=("video", None)), \
+             patch("curl_cffi.requests.get", return_value=_FakeMetaResp()):
+            web_meta = download.identify_url_metadata("https://portal.example.com/watch/sample-s01e01")
+        self.assertTrue(web_meta["success"])
+        self.assertEqual(web_meta["title"], "Sample Series S01E01")
+        self.assertEqual(web_meta["thumbnail"], "https://portal.example.com/posters/s1.jpg")
+
+    def test_series_detector_s01e02_and_1x02_patterns(self):
+        import series_detector
+        p1 = series_detector.detect_episode_pattern("https://portal.example.com/show/s02e05")
+        self.assertIsNotNone(p1)
+        self.assertEqual(p1.season_number, 2)
+        self.assertEqual(p1.current_episode, 5)
+
+        p2 = series_detector.detect_episode_pattern("https://portal.example.com/show/1x04")
+        self.assertIsNotNone(p2)
+        self.assertEqual(p2.season_number, 1)
+        self.assertEqual(p2.current_episode, 4)
+
+    def test_download_single_video_format_fallback_and_retry_paths(self):
+        import tempfile
+        from yt_dlp.utils import DownloadError
+
+        seen_formats = []
+
+        class _BaseMockYdl:
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def add_post_processor(self, *args, **kwargs):
+                pass
+            def in_download_archive(self, info):
+                return False
+
+        class _OkYdl(_BaseMockYdl):
+            def __init__(self, opts):
+                self.opts = opts
+                seen_formats.append(opts.get("format"))
+            def extract_info(self, url, download=True):
+                return {"title": "OK", "id": "ok1"}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch("download.YoutubeDL", side_effect=_OkYdl), \
+                 patch("download.get_url_info", return_value=("video", {"id": "ok1", "title": "OK"})):
+                res = download.download_single_video("https://example.com/v", tmpdir, max_resolution=1080)
+            self.assertTrue(res["success"])
+            self.assertIn("/bestvideo+bestaudio/best", seen_formats[0])
+
+            # Native HLS error triggers hls_prefer_native=False retry
+            calls = []
+            class _HlsRetryYdl(_BaseMockYdl):
+                def __init__(self, opts):
+                    calls.append(dict(opts))
+                def extract_info(self, url, download=True):
+                    if len(calls) == 1:
+                        raise DownloadError("hls fragment error: unable to open for reading")
+                    return {"title": "Fixed HLS", "id": "hls1"}
+
+            with patch("download.YoutubeDL", side_effect=_HlsRetryYdl), \
+                 patch("download.get_url_info", return_value=("video", {"id": "hls1", "title": "Fixed HLS"})):
+                res2 = download.download_single_video("https://cdn.example.com/master.m3u8", tmpdir, _auto_sniffed=True)
+            self.assertTrue(res2["success"])
+            self.assertEqual(len(calls), 2)
+            self.assertIs(calls[1].get("hls_prefer_native"), False)
+
+            # Subtitle error triggers embed_subtitles=False retry
+            sub_calls = []
+            class _SubRetryYdl(_BaseMockYdl):
+                def __init__(self, opts):
+                    sub_calls.append(dict(opts))
+                def extract_info(self, url, download=True):
+                    if len(sub_calls) == 1:
+                        raise DownloadError("Unable to download video subtitles: HTTP Error 429")
+                    return {"title": "No Sub", "id": "sub1"}
+
+            with patch("download.YoutubeDL", side_effect=_SubRetryYdl), \
+                 patch("download.get_url_info", return_value=("video", {"id": "sub1", "title": "No Sub"})):
+                res3 = download.download_single_video("https://example.com/subvid", tmpdir, embed_subtitles=True)
+            self.assertTrue(res3["success"])
+            self.assertEqual(len(sub_calls), 2)
+            self.assertFalse(sub_calls[1].get("writesubtitles", False))
+
+    def test_server_open_browser_and_browser_mode_payload(self):
+        from fastapi.testclient import TestClient
+        import server
+
+        client = TestClient(server.app)
+        with patch("browser_launcher.launch_browser", return_value=True) as mock_launch:
+            r = client.post("/api/open-browser", json={"browser": "chrome", "url": "https://example.com"})
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(r.json()["success"])
+        mock_launch.assert_called_once_with("chrome", "https://example.com")
+
+        with patch("server.threading.Thread") as mock_thread:
+            mock_thread.return_value.start.return_value = None
+            r2 = client.post("/api/download", json={
+                "urls": "https://example.com/watch/1",
+                "browser_mode": "http_only",
+            })
+        self.assertEqual(r2.status_code, 200)
+        data = r2.json()
+        self.assertTrue(data["success"])
+        tid = data.get("task_id")
+        if tid:
+            with server.tasks_lock:
+                server.tasks_store.pop(tid, None)
+
 
 if __name__ == '__main__':
     unittest.main()

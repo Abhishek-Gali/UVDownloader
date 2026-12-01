@@ -187,23 +187,28 @@ def _is_windows_process_running(exe_name: str) -> bool:
         return False
 
 
-def close_browser(browser_name: str, timeout: float = 3.0) -> bool:
+def close_browser(browser_name: str, timeout: float = 3.0, force_kill_all: bool = False) -> bool:
     """
-    Automatically close the given browser so cookie databases are unlocked
-    and no stray browser window remains open after setup.
-    Returns True if a running browser process was closed (or wasn't running), False on error.
+    Close browser processes launched by Universal Video Downloader.
+    By default, avoids killing the user's personal browser windows unless
+    force_kill_all=True is explicitly requested.
     """
     if not browser_name:
         return False
     b = browser_name.lower().strip()
 
     # Terminate any subprocesses we directly spawned first
+    closed_any = False
     for proc in _launched_processes.pop(b, []):
         try:
             if proc.poll() is None:
                 proc.terminate()
+                closed_any = True
         except Exception:
             pass
+
+    if not force_kill_all:
+        return True
 
     try:
         if sys.platform == 'win32':
@@ -294,13 +299,13 @@ def launch_browser(browser_name: str, url: Optional[str] = None) -> bool:
             _launched_processes.setdefault(b, []).append(proc)
             return True
 
-        # Fallback on Windows if direct path was not found
+        # Fallback on Windows if direct path was not found (avoid shell=True injection)
         if sys.platform == 'win32':
             cmd_browser = 'msedge' if b == 'edge' else b
+            args = ['cmd', '/c', 'start', '', cmd_browser]
             if target:
-                proc = subprocess.Popen(f'start {cmd_browser} "{target}"', shell=True)
-            else:
-                proc = subprocess.Popen(f'start {cmd_browser}', shell=True)
+                args.append(target)
+            proc = subprocess.Popen(args, shell=False)
             _launched_processes.setdefault(b, []).append(proc)
             return True
 

@@ -4,6 +4,7 @@ Cleanup script for incomplete video downloads
 """
 import os
 import re
+import time
 import fnmatch
 
 # While downloading separate video+audio streams, yt-dlp writes one
@@ -17,7 +18,7 @@ import fnmatch
 # (18, 140, 251, 313, ...) while leaving a title like "Track.f1.mp3" alone.
 INTERMEDIATE_STREAM = re.compile(r"\.f\d{2,}\.[A-Za-z0-9]+$")
 
-MEDIA_EXTENSIONS = ('.mp4', '.mp3', '.mkv', '.webm')
+MEDIA_EXTENSIONS = ('.mp4', '.mp3', '.mkv', '.webm', '.m4a', '.mov')
 
 CLEANUP_PATTERNS = (
     "*.part",
@@ -39,16 +40,15 @@ def _remove(file_path: str, removed: list) -> None:
         print(f"❌ Failed to remove {file_path}: {error}")
 
 
-def cleanup_incomplete_downloads(downloads_dir="downloads"):
+def cleanup_incomplete_downloads(downloads_dir="downloads", min_age_seconds: float = 0.0):
     """
     Clean up incomplete downloads: partial files (.part, .ytdl, .temp)
     and orphaned per-stream intermediates left by an interrupted merge.
 
-    Note that removing .part files discards resume progress, so an
-    interrupted download starts over rather than continuing.
-
     Args:
         downloads_dir (str): Directory to clean
+        min_age_seconds (float): Skip files modified more recently than this
+            threshold so active downloads are never deleted mid-flight.
 
     Returns:
         Tuple[int, int]: (files removed, complete downloads remaining)
@@ -62,16 +62,30 @@ def cleanup_incomplete_downloads(downloads_dir="downloads"):
 
     cleaned_files = []
     complete_count = 0
+    now = time.time()
 
     for root, _dirs, files in os.walk(downloads_dir):
         for name in files:
             file_path = os.path.join(root, name)
-            if any(fnmatch.fnmatch(name, pat) for pat in CLEANUP_PATTERNS):
+            name_lower = name.lower()
+            is_temp = (
+                any(fnmatch.fnmatch(name_lower, pat.lower()) for pat in CLEANUP_PATTERNS)
+                or bool(INTERMEDIATE_STREAM.search(name))
+            )
+            if is_temp:
+                if min_age_seconds > 0:
+                    try:
+                        if (now - os.path.getmtime(file_path)) < min_age_seconds:
+                            continue
+                    except OSError:
+                        continue
                 _remove(file_path, cleaned_files)
-            elif INTERMEDIATE_STREAM.search(name):
-                _remove(file_path, cleaned_files)
-            elif name.endswith(MEDIA_EXTENSIONS):
-                complete_count += 1
+            elif name_lower.endswith(MEDIA_EXTENSIONS):
+                try:
+                    if os.path.getsize(file_path) > 0:
+                        complete_count += 1
+                except OSError:
+                    pass
 
     if cleaned_files:
         print(

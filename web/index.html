@@ -237,12 +237,26 @@
 
               <!-- Cell 3: Cookie Auth & Stream Referer -->
               <div class="config-cell">
-                <div class="cell-label">Cookie auth & stream referer</div>
+                <div class="cell-label">Cookie auth & browser mode</div>
                 <div class="form-group">
                   <label for="cookiesBrowserSelect" class="form-sublabel">Session cookies source</label>
-                  <select id="cookiesBrowserSelect" class="control-select">
-                    <option value="">None (anonymous / public content)</option>
-                    <option value="file">From Cookie File (cookies.txt)…</option>
+                  <div class="input-action-row">
+                    <select id="cookiesBrowserSelect" class="control-select">
+                      <option value="">None (No Browser Cookies)</option>
+                      <option value="file">From Cookie File (cookies.txt)…</option>
+                    </select>
+                    <button type="button" class="btn btn-outline btn-sm" id="openBrowserBtn" hidden title="Open browser to sign in or establish session cookies">
+                      <span>Open browser</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="form-group">
+                  <label for="snifferModeSelect" class="form-sublabel">Stream extraction mode</label>
+                  <select id="snifferModeSelect" class="control-select">
+                    <option value="auto" selected>Auto (Fast HTTP + Headless Browser)</option>
+                    <option value="http_only">No Browser (Fast HTTP Only)</option>
+                    <option value="visible">Interactive Visible Browser</option>
                   </select>
                 </div>
 

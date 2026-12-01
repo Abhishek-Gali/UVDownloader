@@ -37,10 +37,21 @@ def get_token_ip_version(stream_url: str) -> Optional[int]:
     return None
 
 
-def is_sniffer_available() -> bool:
-    """Check if Playwright is installed and ready."""
+def is_browser_sniffer_available() -> bool:
+    """Check if Playwright is installed for browser-based stream sniffing."""
     try:
-        import playwright
+        import playwright  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def is_sniffer_available() -> bool:
+    """Check if stream sniffing (Playwright browser or curl_cffi HTTP extractor) is ready."""
+    if is_browser_sniffer_available():
+        return True
+    try:
+        import curl_cffi  # noqa: F401
         return True
     except ImportError:
         return False
@@ -130,7 +141,8 @@ def _classify_stream_url(url: str) -> Optional[int]:
     if is_m3u8:
         if "master.m3u8" in lower_url or "playlist.m3u8" in lower_url or "master.txt" in lower_url:
             return 1
-        if any(tag in lower_url for tag in ["audio", "sound", "sub", "caption"]):
+        tail_and_query = "/".join(path_part.split("/")[-2:]) + ("?" + lower_url.split("?", 1)[1] if "?" in lower_url else "")
+        if any(tag in tail_and_query for tag in ("audio", "sound", "sub", "caption")):
             return 8
         return 2
     if is_mpd:
@@ -331,24 +343,36 @@ def _resolve_netout_stream(page_url: str) -> Optional[Dict[str, Any]]:
         captured_subtitles: List[Dict[str, Any]] = []
 
         headers = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
             'Referer': 'https://vidout.pages.dev/',
             'Origin': 'https://vidout.pages.dev'
         }
 
-        if movie_id:
-            gh_url = f'https://raw.githubusercontent.com/Watchout2025/api/refs/heads/main/hls/movie/{movie_id}'
+        def _http_get_text(u: str, req_headers: Optional[Dict[str, str]] = None, req_timeout: float = 5.0) -> Optional[str]:
             try:
-                req = urllib.request.Request(gh_url, headers={'User-Agent': headers['User-Agent']})
-                with urllib.request.urlopen(req, timeout=6) as r:
-                    if r.status == 200:
-                        raw_key = r.read().decode('utf-8', errors='ignore').strip()
-                        if raw_key and raw_key.startswith('http'):
-                            stream_url = raw_key
-                        elif raw_key and not raw_key.startswith('http'):
-                            stream_url = f'https://watchout.live/#{raw_key}&api=all'
+                from curl_cffi import requests as c_requests
+                r = c_requests.get(u, headers=req_headers or {}, impersonate="chrome", timeout=req_timeout)
+                if r.status_code == 200:
+                    return r.text
             except Exception:
                 pass
+            try:
+                req = urllib.request.Request(u, headers=req_headers or {'User-Agent': 'Mozilla/5.0'})
+                with urllib.request.urlopen(req, timeout=req_timeout) as r:
+                    if r.status == 200:
+                        return r.read().decode('utf-8', errors='ignore')
+            except Exception:
+                pass
+            return None
+
+        if movie_id:
+            gh_url = f'https://raw.githubusercontent.com/Watchout2025/api/refs/heads/main/hls/movie/{movie_id}'
+            raw_key = _http_get_text(gh_url, req_timeout=6.0)
+            if raw_key:
+                raw_key = raw_key.strip()
+                if raw_key.startswith('http'):
+                    stream_url = raw_key
+                else:
+                    stream_url = f'https://watchout.live/#{raw_key}&api=all'
 
             if not stream_url:
                 stream_url = f'https://vidy.st/movie/{movie_id}?autoplay=true'
@@ -358,29 +382,28 @@ def _resolve_netout_stream(page_url: str) -> Optional[Dict[str, Any]]:
                 f'https://db.wecollege.net/3/movie/{movie_id}',
                 f'https://api.cinewave.qzz.io/api/tmdb?path=/movie/{movie_id}'
             ]:
-                try:
-                    treq = urllib.request.Request(tmdb_url, headers={'User-Agent': headers['User-Agent']})
-                    with urllib.request.urlopen(treq, timeout=4) as tr:
-                        td = json.loads(tr.read().decode('utf-8', errors='ignore'))
+                txt = _http_get_text(tmdb_url, req_timeout=4.0)
+                if txt:
+                    try:
+                        td = json.loads(txt)
                         t_val = td.get('title') or td.get('original_title')
                         if t_val:
                             title = t_val.strip()
                             break
-                except Exception:
-                    pass
+                    except Exception:
+                        pass
 
         elif series_id:
             gh_url = f'https://raw.githubusercontent.com/Watchout2025/api/refs/heads/main/hls/tv/{series_id}/S{season_num}.json'
-            try:
-                req = urllib.request.Request(gh_url, headers={'User-Agent': headers['User-Agent']})
-                with urllib.request.urlopen(req, timeout=6) as r:
-                    if r.status == 200:
-                        ep_map = json.loads(r.read().decode('utf-8', errors='ignore'))
-                        s_u = ep_map.get(str(episode_num)) or ep_map.get(f'E{episode_num}') or ep_map.get(episode_num)
-                        if s_u and isinstance(s_u, str):
-                            stream_url = s_u.strip()
-            except Exception:
-                pass
+            txt = _http_get_text(gh_url, req_timeout=6.0)
+            if txt and txt.strip():
+                try:
+                    ep_map = json.loads(txt)
+                    s_u = ep_map.get(str(episode_num)) or ep_map.get(f'E{episode_num}') or ep_map.get(episode_num)
+                    if s_u and isinstance(s_u, str):
+                        stream_url = s_u.strip()
+                except Exception:
+                    pass
 
             if not stream_url:
                 stream_url = f'https://vidy.st/tv/{series_id}/{season_num}/{episode_num}?autoplay=true'
@@ -389,16 +412,16 @@ def _resolve_netout_stream(page_url: str) -> Optional[Dict[str, Any]]:
                 f'https://db.wecollege.net/3/tv/{series_id}',
                 f'https://api.cinewave.qzz.io/api/tmdb?path=/tv/{series_id}'
             ]:
-                try:
-                    treq = urllib.request.Request(tmdb_url, headers={'User-Agent': headers['User-Agent']})
-                    with urllib.request.urlopen(treq, timeout=4) as tr:
-                        td = json.loads(tr.read().decode('utf-8', errors='ignore'))
+                txt = _http_get_text(tmdb_url, req_timeout=4.0)
+                if txt:
+                    try:
+                        td = json.loads(txt)
                         s_name = td.get('name') or td.get('original_name') or td.get('title')
                         if s_name:
                             title = f"{s_name.strip()} - S{season_num:02d}E{episode_num:02d}"
                             break
-                except Exception:
-                    pass
+                    except Exception:
+                        pass
 
         # Probe for subtitles if HLS / urlset stream
         if stream_url and '/hls3/' in stream_url:
@@ -416,21 +439,16 @@ def _resolve_netout_stream(page_url: str) -> Optional[Dict[str, Any]]:
                 for code, lang, label in sub_targets:
                     for cdn in cdn_domains:
                         vtt_u = f"https://{srv}.{cdn}/vtt/{prefix}/{folder_id}/{file_prefix}_{code}.vtt"
-                        try:
-                            req = urllib.request.Request(vtt_u, headers=headers)
-                            with urllib.request.urlopen(req, timeout=1.5) as r:
-                                if r.status == 200:
-                                    captured_subtitles.append({
-                                        "url": vtt_u,
-                                        "lang": lang,
-                                        "label": label,
-                                        "default": (lang == 'en'),
-                                        "referer": "https://vidout.pages.dev/",
-                                        "headers": headers
-                                    })
-                                    break
-                        except Exception:
-                            pass
+                        if _http_get_text(vtt_u, req_headers=headers, req_timeout=1.5):
+                            captured_subtitles.append({
+                                "url": vtt_u,
+                                "lang": lang,
+                                "label": label,
+                                "default": (lang == 'en'),
+                                "referer": "https://vidout.pages.dev/",
+                                "headers": headers
+                            })
+                            break
 
         # Return direct stream info if direct manifest
         if stream_url and any(x in stream_url.lower() for x in ('.txt', '.m3u8', '.mp4', '/hls3/')) and not stream_url.startswith('https://vidy.st'):
@@ -455,20 +473,241 @@ def _resolve_netout_stream(page_url: str) -> Optional[Dict[str, Any]]:
     return None
 
 
-def sniff_stream(page_url: str, timeout: int = 35) -> Optional[Dict[str, Any]]:
+def _http_sniff_stream(
+    page_url: str,
+    nav_url: Optional[str] = None,
+    nav_referer: Optional[str] = None,
+    custom_headers: Optional[Dict[str, str]] = None,
+    cookie_file: Optional[str] = None,
+    timeout: float = 10.0,
+    preserve_title: str = "",
+) -> Optional[Dict[str, Any]]:
     """
-    Load any streaming webpage in a background headless browser,
-    intercept the underlying .m3u8 / .mpd media stream, and capture its headers.
+    Fast, zero-browser HTTP stream extractor using curl_cffi TLS impersonation + DoH.
+    Inspects player HTML, embedded JSON/JS, window.__P configs, and 1-hop player iframes
+    for .m3u8 / .mpd / direct video streams before escalating to a headless browser.
+    """
+    try:
+        from curl_cffi import requests as c_requests
+        from curl_cffi.curl import CurlOpt
+        from urllib.parse import urlparse, urljoin
+        import html as html_lib
+    except ImportError:
+        return None
 
-    Args:
-        page_url (str): The URL of the video page on any website
-        timeout (int): Maximum seconds to wait for a stream to appear
+    target = nav_url or page_url
+    base_ref = nav_referer or page_url
+    found_streams: List[Dict[str, Any]] = []
+    found_subs: List[Dict[str, Any]] = []
+    captured_cookies: List[Dict[str, Any]] = []
+    extracted_title = preserve_title
+    cf_blocked = False
 
-    Returns:
-        Optional[Dict]: Dictionary containing stream_url, title, referer, headers,
-                        or None if no stream was detected.
+    # Load any user Netscape cookie_file or cached domain cookies
+    cookie_jar_dict: Dict[str, Dict[str, str]] = {}
+    if cookie_file and os.path.isfile(cookie_file):
+        try:
+            from http.cookiejar import MozillaCookieJar
+            mjar = MozillaCookieJar(cookie_file)
+            mjar.load(ignore_discard=True, ignore_expires=True)
+            for c in mjar:
+                dom = (c.domain or "").lstrip(".")
+                cookie_jar_dict.setdefault(dom, {})[c.name] = c.value
+        except Exception:
+            pass
+
+    try:
+        import series_detector
+        series_detector._load_domain_cookies()
+    except Exception:
+        series_detector = None
+
+    def _get_cookies_for_host(host: str) -> Dict[str, str]:
+        merged: Dict[str, str] = {}
+        if series_detector is not None:
+            with series_detector._COOKIE_LOCK:
+                for d, cks in series_detector._domain_cookies.items():
+                    if host == d or host.endswith("." + d):
+                        merged.update(cks)
+        for d, cks in cookie_jar_dict.items():
+            if host == d or host.endswith("." + d):
+                merged.update(cks)
+        return merged
+
+    def _fetch_html(fetch_url: str, ref: str) -> Optional[Tuple[str, str, Dict[str, str]]]:
+        nonlocal cf_blocked
+        p = urlparse(fetch_url)
+        host = (p.netloc or "").split(":")[0].lower()
+        if not host or any(bad in fetch_url.lower() for bad in _AD_BLOCKLIST):
+            return None
+        curl_opts = {}
+        if series_detector is not None:
+            try:
+                dip = series_detector.resolve_doh_ip(host)
+                if dip:
+                    curl_opts[CurlOpt.RESOLVE] = [f"{host}:443:{dip}"]
+            except Exception:
+                pass
+        hdrs = dict(custom_headers or {})
+        if ref and not any(k.lower() == "referer" for k in hdrs):
+            hdrs["Referer"] = ref
+        try:
+            r = c_requests.get(
+                fetch_url,
+                headers=hdrs,
+                cookies=_get_cookies_for_host(host),
+                impersonate="chrome",
+                timeout=timeout,
+                allow_redirects=True,
+                curl_options=curl_opts,
+            )
+            if hasattr(r, "cookies") and r.cookies:
+                ck_dict = r.cookies.get_dict()
+                for ck_name, ck_val in ck_dict.items():
+                    captured_cookies.append({"name": ck_name, "value": ck_val, "domain": host, "path": "/"})
+                if series_detector is not None and ck_dict:
+                    with series_detector._COOKIE_LOCK:
+                        series_detector._domain_cookies.setdefault(host, {}).update(ck_dict)
+                    series_detector._save_domain_cookies()
+
+            if r.status_code in (403, 503):
+                low = (r.text or "").lower()
+                if any(tok in low for tok in ("just a moment", "cf-turnstile", "attention required", "verify you are human")):
+                    cf_blocked = True
+                return None
+            if r.status_code != 200:
+                return None
+
+            ctype = (r.headers.get("content-type") or "").lower()
+            final_url = str(r.url or fetch_url)
+            if any(ct in ctype for ct in ("video/mp4", "video/webm", "video/x-m4v")):
+                found_streams.append({"url": final_url, "priority": 4, "referer": ref, "headers": hdrs})
+                return None
+            txt = r.text or ""
+            stripped = txt.lstrip()
+            if stripped.startswith("#EXTM3U") or "<MPD" in stripped[:400]:
+                prio = 1 if ("#EXT-X-STREAM-INF" in txt or "<MPD" in stripped[:400]) else 2
+                found_streams.append({"url": final_url, "priority": prio, "referer": ref, "headers": hdrs})
+                return None
+            return txt, final_url, hdrs
+        except Exception:
+            return None
+
+    def _scan_html(html_text: str, page_u: str, hdrs: Dict[str, str], depth: int = 0) -> None:
+        nonlocal extracted_title
+        if not html_text:
+            return
+        if not extracted_title:
+            m_t = re.search(r"<title[^>]*>(.*?)</title>", html_text, re.I | re.S)
+            if m_t:
+                ct = clean_page_title(html_lib.unescape(m_t.group(1)))
+                if ct and ct.lower() not in ("quick check", "just a moment", "just a moment...", "player", "attention required"):
+                    extracted_title = ct
+
+        p_u = urlparse(page_u)
+        frame_origin = f"{p_u.scheme or 'https'}://{p_u.netloc}" if p_u.netloc else ""
+        frame_hdrs = {"referer": page_u}
+        if frame_origin:
+            frame_hdrs["origin"] = frame_origin
+
+        # 1. Check window.__P encrypted payload
+        m_p = re.search(r'window\.__P\s*=\s*["\']([A-Za-z0-9+/=]+)["\']', html_text)
+        if m_p:
+            try:
+                raw = base64.b64decode(m_p.group(1))
+                key = b"otaku-embed-v1"
+                xored = bytes(b ^ key[i % len(key)] for i, b in enumerate(raw))
+                p_data = json.loads(xored.decode("utf-8"))
+                if p_data.get("src"):
+                    found_streams.append({"url": p_data["src"], "priority": 1, "referer": page_u, "headers": frame_hdrs})
+                for sub in p_data.get("subtitles") or []:
+                    if sub.get("src"):
+                        found_subs.append({
+                            "url": sub["src"],
+                            "lang": sub.get("lang") or "en",
+                            "label": sub.get("label") or "English",
+                            "default": bool(sub.get("default", False)),
+                            "referer": page_u,
+                            "headers": frame_hdrs,
+                        })
+            except Exception:
+                pass
+
+        # 2. Direct .m3u8 / .mpd / master.txt URLs in HTML/scripts
+        for match_url in _STREAM_URL_RE.findall(html_text.replace("\\/", "/")):
+            prio = _classify_stream_url(match_url)
+            if prio is not None and not any(s["url"] == match_url for s in found_streams):
+                found_streams.append({"url": match_url, "priority": prio, "referer": page_u, "headers": frame_hdrs})
+
+        # 3. <video>/<source> and <track> tags
+        for src_m in re.finditer(r'<(?:video|source)[^>]+src=["\']([^"\']+)["\']', html_text, re.I):
+            cand = urljoin(page_u, html_lib.unescape(src_m.group(1).strip()))
+            prio = _classify_stream_url(cand)
+            if prio is not None and not any(s["url"] == cand for s in found_streams):
+                found_streams.append({"url": cand, "priority": prio, "referer": page_u, "headers": frame_hdrs})
+        for tr_m in re.finditer(r'<track[^>]+src=["\']([^"\']+)["\']', html_text, re.I):
+            t_u = urljoin(page_u, html_lib.unescape(tr_m.group(1).strip()))
+            if not any(s["url"] == t_u for s in found_subs):
+                found_subs.append({"url": t_u, "lang": "en", "label": "English", "default": True, "referer": page_u, "headers": frame_hdrs})
+
+        # 4. Follow up to 2 player iframes (depth <= 1) if no HLS/DASH manifest found yet
+        if depth < 1 and not any(s["priority"] <= 3 for s in found_streams):
+            iframes = re.findall(r'<iframe[^>]+src=["\']([^"\']+)["\']', html_text, re.I)
+            followed = 0
+            for raw_if in iframes:
+                if followed >= 2:
+                    break
+                abs_if = urljoin(page_u, html_lib.unescape(raw_if.strip()))
+                if not abs_if.startswith(("http://", "https://")) or any(bad in abs_if.lower() for bad in _AD_BLOCKLIST):
+                    continue
+                followed += 1
+                res_if = _fetch_html(abs_if, page_u)
+                if res_if:
+                    _scan_html(res_if[0], res_if[1], res_if[2], depth=depth + 1)
+
+    res = _fetch_html(target, base_ref)
+    if res:
+        _scan_html(res[0], res[1], res[2], depth=0)
+
+    if not found_streams:
+        if cf_blocked:
+            return {"stream_url": None, "cloudflare_challenge": True, "title": extracted_title, "cookies": captured_cookies}
+        return None
+
+    found_streams.sort(key=lambda s: s["priority"])
+    chosen = found_streams[0]
+    return {
+        "stream_url": chosen["url"],
+        "title": extracted_title,
+        "referer": chosen.get("referer") or page_url,
+        "headers": chosen.get("headers") or {},
+        "cookies": captured_cookies,
+        "ip_version": get_token_ip_version(chosen["url"]),
+        "subtitles": found_subs,
+    }
+
+
+def sniff_stream(
+    page_url: str,
+    timeout: int = 35,
+    cancel_event: Optional[threading.Event] = None,
+    browser_mode: str = "auto",
+    custom_headers: Optional[Dict[str, str]] = None,
+    cookie_file: Optional[str] = None,
+    referer: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Extract the underlying .m3u8 / .mpd media stream from any streaming webpage.
+
+    browser_mode:
+      - 'auto' (default): fast no-browser HTTP extraction first, then headless browser if needed
+      - 'http_only': pure curl_cffi HTTP extraction (no browser launched)
+      - 'headless': force headless Chromium sniffer
+      - 'visible': launch visible Chromium window so user can interact/sign in directly
     """
     if not is_sniffer_available():
+        return None
+    if cancel_event and cancel_event.is_set():
         return None
 
     netout_info = _resolve_netout_stream(page_url)
@@ -476,26 +715,51 @@ def sniff_stream(page_url: str, timeout: int = 35) -> Optional[Dict[str, Any]]:
         if netout_info.get("stream_url"):
             return netout_info
 
-    from playwright.sync_api import sync_playwright
-
-    captured_streams: List[Dict[str, Any]] = []
-    captured_subtitles: List[Dict[str, Any]] = []
-    page_title = ""
-
     direct_info = _resolve_vidsrc_player_url(page_url)
+    resolved_title = ""
+    preserve_resolved_title = False
     if not direct_info and netout_info and netout_info.get("player_nav_url"):
         direct_info = (netout_info["player_nav_url"], netout_info.get("player_nav_referer", page_url))
         if netout_info.get("title"):
-            page_title = netout_info["title"]
+            resolved_title = netout_info["title"]
+            preserve_resolved_title = True
 
     nav_url = direct_info[0] if direct_info else page_url
-    nav_referer = direct_info[1] if direct_info else page_url
+    nav_referer = referer or (direct_info[1] if direct_info else page_url)
+
+    mode = (browser_mode or "auto").lower().strip()
+    if mode in ("auto", "http_only"):
+        http_res = _http_sniff_stream(
+            page_url=page_url,
+            nav_url=nav_url,
+            nav_referer=nav_referer,
+            custom_headers=custom_headers,
+            cookie_file=cookie_file,
+            timeout=min(10.0, float(timeout)),
+            preserve_title=resolved_title,
+        )
+        if http_res and http_res.get("stream_url"):
+            return http_res
+        if mode == "http_only":
+            return http_res
+
+    if not is_browser_sniffer_available():
+        return None
+
+    from playwright.sync_api import sync_playwright
+    from urllib.parse import urlparse
+
+    captured_streams: List[Dict[str, Any]] = []
+    captured_subtitles: List[Dict[str, Any]] = []
+    all_cookies: List[Dict[str, Any]] = []
+    page_title = resolved_title
+    cloudflare_challenge_seen = False
 
     _SNIFFER_SEMAPHORE.acquire()
     try:
         with sync_playwright() as p:
             channel = _find_browser_channel()
-            launch_kwargs: Dict[str, Any] = {"headless": True}
+            launch_kwargs: Dict[str, Any] = {"headless": (mode != "visible")}
             if channel:
                 launch_kwargs["channel"] = channel
 
@@ -510,6 +774,19 @@ def sniff_stream(page_url: str, timeout: int = 35) -> Optional[Dict[str, Any]]:
                 "--dns-over-https-mode=secure",
                 "--dns-over-https-templates=https://dns.google/dns-query{?dns}"
             ]
+            try:
+                from series_detector import resolve_doh_ip
+                rules = []
+                for h_raw in (urlparse(page_url).netloc, urlparse(nav_url).netloc):
+                    h = (h_raw or "").split(":")[0]
+                    if h:
+                        hip = resolve_doh_ip(h)
+                        if hip:
+                            rules.append(f"MAP {h} {hip}")
+                if rules:
+                    browser_args.append(f"--host-resolver-rules={', '.join(dict.fromkeys(rules))}")
+            except Exception:
+                pass
             launch_kwargs["args"] = browser_args
 
             try:
@@ -519,527 +796,586 @@ def sniff_stream(page_url: str, timeout: int = 35) -> Optional[Dict[str, Any]]:
                 launch_kwargs.pop("channel", None)
                 browser = p.chromium.launch(**launch_kwargs)
 
-            context = browser.new_context(
-                viewport={"width": 1280, "height": 720},
-                user_agent=(
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-                ),
-                bypass_csp=True,
-                ignore_https_errors=True,
-            )
-
-            # Pre-seed cached clearance cookies
             try:
-                from series_detector import _domain_cookies, _load_domain_cookies
-                _load_domain_cookies()
-                from urllib.parse import urlparse
-                orig_domain = urlparse(page_url).netloc.split(':')[0]
-                cks = _domain_cookies.get(orig_domain, {})
-                if cks:
-                    pw_cookies = [
-                        {"name": k, "value": v, "domain": orig_domain, "path": "/"}
-                        for k, v in cks.items()
-                    ]
-                    context.add_cookies(pw_cookies)
-            except Exception:
-                pass
-
-            # Mask webdriver and prevent anti-devtool scripts from terminating playback
-            context.add_init_script("""
-                Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-                window.chrome = { runtime: {} };
-                window.disableDevtool = { isRunning: false, stop: () => {}, disable: () => {} };
-                window.DisableDevtool = function() {};
-            """)
-
-            page = context.new_page()
-
-            # Abort aggressive anti-devtool blockers that terminate DOM on automation detection
-            page.route("**/*disable-devtool*", lambda route: route.abort())
-
-            # Automatically close popups/popunders spawned by ad networks
-            page.on("popup", lambda popup: popup.close() if not popup.is_closed() else None)
-
-            def handle_request(request):
-                req_url = request.url
-                lower_url = req_url.lower()
-
-                # Ignore ad trackers, telemetry, and common analytics
-                if any(bad in lower_url for bad in _AD_BLOCKLIST):
-                    return
-
-                # Check for streaming manifests or video sources
-                stream_priority = _classify_stream_url(req_url)
-
-                # Check for subtitle files (.vtt / .srt or subtitle tracks), ignoring storyboard thumbnails
-                is_thumbnail_vtt = "thumbnail" in lower_url or "sprite" in lower_url or "preview" in lower_url
-                is_sub = not is_thumbnail_vtt and (
-                    any(ext in lower_url for ext in [".vtt", ".srt"]) or (
-                        any(tag in lower_url for tag in ["/subs/", "/subtitles/", "sub_en", "eng.vtt", "caption"])
-                        and stream_priority is None
-                    )
+                # Omit hardcoded Chrome/124 UA so native Sec-Ch-Ua / TLS fingerprint matches
+                context = browser.new_context(
+                    viewport={"width": 1280, "height": 720},
+                    bypass_csp=True,
+                    ignore_https_errors=True,
                 )
 
-                if is_sub and stream_priority is None:
-                    headers = dict(request.headers)
-                    lang = "en"
-                    label = "English"
-                    if any(x in lower_url for x in ["ind", "indo", "id."]):
-                        lang, label = "id", "Indonesian"
-                    elif any(x in lower_url for x in ["spa", "es."]):
-                        lang, label = "es", "Spanish"
-                    elif any(x in lower_url for x in ["fra", "fr."]):
-                        lang, label = "fr", "French"
-                    elif any(x in lower_url for x in ["tha", "th."]):
-                        lang, label = "th", "Thai"
-                    elif any(x in lower_url for x in ["ara", "ar."]):
-                        lang, label = "ar", "Arabic"
-                    elif any(x in lower_url for x in ["por", "pt."]):
-                        lang, label = "pt", "Portuguese"
-                    elif any(x in lower_url for x in ["ger", "de."]):
-                        lang, label = "de", "German"
-                    elif any(x in lower_url for x in ["ita", "it."]):
-                        lang, label = "it", "Italian"
-                    elif any(x in lower_url for x in ["rus", "ru."]):
-                        lang, label = "ru", "Russian"
-                    elif any(x in lower_url for x in ["vie", "vi."]):
-                        lang, label = "vi", "Vietnamese"
-                    elif any(x in lower_url for x in ["jpn", "ja.", "japan"]):
-                        lang, label = "ja", "Japanese"
-
-                    if not any(s["url"] == req_url for s in captured_subtitles):
-                        captured_subtitles.append({
-                            "url": req_url,
-                            "lang": lang,
-                            "label": label,
-                            "referer": headers.get("referer"),
-                            "headers": headers,
-                            "default": (lang == "en")
-                        })
-
-                if stream_priority is not None and not any(s["url"] == req_url for s in captured_streams):
-                    headers = dict(request.headers)
-                    captured_streams.append({
-                        "url": req_url,
-                        "priority": stream_priority,
-                        "referer": headers.get("referer"),
-                        "headers": headers,
-                    })
-
-            page.on("request", handle_request)
-
-            def handle_response(response):
+                # Pre-seed all cached clearance cookies across known domains
                 try:
-                    raw_url = response.url
-                    resp_url = raw_url.lower()
-                    if any(bad in resp_url for bad in _AD_BLOCKLIST):
-                        return
-
-                    ctype = response.headers.get("content-type", "").lower()
-                    path_part = resp_url.split("#", 1)[0].split("?", 1)[0]
-
-                    # Detect direct video responses by Content-Type (mp4/webm)
-                    if response.status in (200, 206) and any(ct in ctype for ct in ("video/mp4", "video/webm", "video/x-m4v")):
-                        req_headers = dict(response.request.headers)
-                        if not any(s["url"] == raw_url for s in captured_streams):
-                            captured_streams.append({
-                                "url": raw_url,
-                                "priority": 4,
-                                "referer": req_headers.get("referer"),
-                                "headers": req_headers,
-                            })
-
-                    # Detect extensionless HLS (#EXTM3U) or DASH (<MPD) manifests by response content/type
-                    is_static_asset = any(
-                        path_part.endswith(ext)
-                        for ext in _SEGMENT_EXTS
-                    )
-                    if response.status in (200, 206) and not is_static_asset and (
-                        any(k in ctype for k in ("mpegurl", "m3u8", "dash+xml"))
-                        or ("text/plain" in ctype)
-                        or ("application/octet-stream" in ctype)
-                        or ("/pl/" in resp_url)
-                    ):
+                    import series_detector
+                    series_detector._load_domain_cookies()
+                    cookie_lock = getattr(series_detector, "_COOKIE_LOCK", None)
+                    if cookie_lock:
+                        with cookie_lock:
+                            ck_snapshot = {d: dict(v) for d, v in series_detector._domain_cookies.items()}
+                    else:
+                        ck_snapshot = dict(series_detector._domain_cookies)
+                    pw_cookies = []
+                    for dom, cks in ck_snapshot.items():
+                        if dom and isinstance(cks, dict):
+                            for k, v in cks.items():
+                                if k and v:
+                                    pw_cookies.append({"name": k, "value": str(v), "domain": dom, "path": "/"})
+                    if cookie_file and os.path.isfile(cookie_file):
                         try:
-                            body = response.text()
-                            stripped = body.lstrip()
-                            if stripped.startswith("#EXTM3U") or "<MPD" in stripped[:400]:
-                                req_headers = dict(response.request.headers)
-                                is_master = ("#EXT-X-STREAM-INF" in body) or ("<MPD" in stripped[:400])
-                                priority = 1 if is_master else 2
-                                if not any(s["url"] == raw_url for s in captured_streams):
-                                    captured_streams.append({
-                                        "url": raw_url,
-                                        "priority": priority,
-                                        "referer": req_headers.get("referer"),
-                                        "headers": req_headers,
-                                    })
+                            from http.cookiejar import MozillaCookieJar
+                            mjar = MozillaCookieJar(cookie_file)
+                            mjar.load(ignore_discard=True, ignore_expires=True)
+                            for c in mjar:
+                                dom = (c.domain or "").lstrip(".")
+                                if dom and c.name and c.value is not None:
+                                    pw_cookies.append({"name": c.name, "value": str(c.value), "domain": dom, "path": c.path or "/"})
                         except Exception:
                             pass
-
-                    # Extract stream URLs & subtitle tracks from player JSON API responses
-                    if response.status == 200 and ("json" in ctype or any(k in resp_url for k in ["/sources", "/servers", "/stream/", "/sub", "tracks", "/ajax/", "/embed/", "/api/", "/player"])):
-                        if "json" in ctype or "text" in ctype:
-                            text = response.text()
-                            if any(tok in text for tok in (".m3u8", ".mpd", "master.txt", "sources", "tracks", "subtitles", ".vtt")):
-                                import json as json_mod
-                                try:
-                                    data = json_mod.loads(text)
-                                    req_headers = dict(response.request.headers)
-                                    for stream_cand in _extract_streams_from_json(data, response.url, req_headers):
-                                        if not any(s["url"] == stream_cand["url"] for s in captured_streams):
-                                            captured_streams.append(stream_cand)
-
-                                    tracks = data.get("tracks") or data.get("subtitles") or [] if isinstance(data, dict) else []
-                                    if isinstance(tracks, list):
-                                        for tr in tracks:
-                                            if isinstance(tr, dict):
-                                                tr_url = tr.get("file") or tr.get("src") or tr.get("url")
-                                                if tr_url and any(ext in tr_url.lower() for ext in [".vtt", ".srt", "sub"]):
-                                                    tr_lang = tr.get("lang") or tr.get("language") or tr.get("label") or "en"
-                                                    tr_label = tr.get("label") or tr.get("name") or tr_lang
-                                                    is_def = tr.get("default", False) or (str(tr_lang).lower() in ("en", "eng", "english"))
-                                                    if not any(s["url"] == tr_url for s in captured_subtitles):
-                                                        captured_subtitles.append({
-                                                            "url": tr_url,
-                                                            "lang": tr_lang,
-                                                            "label": tr_label,
-                                                            "referer": response.url,
-                                                            "headers": req_headers,
-                                                            "default": bool(is_def)
-                                                        })
-                                except Exception:
-                                    pass
+                    if pw_cookies:
+                        context.add_cookies(pw_cookies)
                 except Exception:
                     pass
 
-            page.on("response", handle_response)
+                # Mask webdriver and prevent anti-devtool scripts from terminating playback
+                context.add_init_script("""
+                    Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+                    window.chrome = window.chrome || { runtime: {} };
+                    window.disableDevtool = { isRunning: false, stop: () => {}, disable: () => {} };
+                    window.DisableDevtool = function() {};
+                """)
 
-            for goto_attempt in range(3):
-                try:
-                    goto_kwargs = {"timeout": timeout * 1000, "wait_until": "domcontentloaded"}
-                    if direct_info and nav_referer:
-                        goto_kwargs["referer"] = nav_referer
-                    page.goto(nav_url, **goto_kwargs)
-                    break
-                except Exception:
-                    if goto_attempt == 2:
-                        pass
-                    page.wait_for_timeout(1000)
+                page = context.new_page()
 
-            try:
-                raw_title = page.title()
-                page_title = clean_page_title(raw_title)
-            except Exception:
-                page_title = ""
+                # Abort aggressive anti-devtool blockers that terminate DOM on automation detection
+                page.route("**/*disable-devtool*", lambda route: route.abort())
 
-            start_time = time.time()
-            last_action_time = 0.0
+                # Automatically close popups/popunders spawned by ad networks
+                page.on("popup", lambda popup: popup.close() if not popup.is_closed() else None)
 
-            def click_interstitials():
-                clicked = False
-                try:
-                    if page.url.startswith("chrome-error://"):
-                        return False
-                    for sel in [
-                        'button:has-text("Continue to")', 'a:has-text("Continue to")',
-                        'button:has-text("Continue")', 'a:has-text("Continue")',
-                        'button:has-text("Proceed")', 'a:has-text("Proceed")',
-                        'button:has-text("Verify")', 'button:has-text("Click to verify")',
-                        '#b'
-                    ]:
-                        btn = page.locator(sel).first
-                        if btn.is_visible(timeout=800) and btn.is_enabled(timeout=800):
-                            btn.click(force=True, timeout=800)
-                            page.wait_for_timeout(500)
-                            clicked = True
-                            break
-                except Exception:
-                    pass
-                return clicked
+                def handle_request(request):
+                    req_url = request.url
+                    lower_url = req_url.lower()
 
-            # Handle multi-step interstitials (e.g. Cineb 2-step quick checks)
-            for _ in range(5):
-                if not click_interstitials():
-                    page.wait_for_timeout(300)
-                    if not click_interstitials():
-                        break
+                    # Ignore ad trackers, telemetry, and common analytics
+                    if any(bad in lower_url for bad in _AD_BLOCKLIST):
+                        return
 
-            # Neutralize transparent ad-clickjack overlays
-            try:
-                page.evaluate("""() => {
-                    const adSelectors = [
-                        '#lkyib', '#xchmfb4', '[id^="container-"]', 
-                        'div[style*="z-index: 2147483647"]',
-                        'div[style*="z-index: 999999"]',
-                        'div[style*="z-index: 100000"]',
-                        'a[target="_blank"][style*="position: fixed"]',
-                        'a[target="_blank"][style*="position: absolute"]'
-                    ];
-                    document.querySelectorAll(adSelectors.join(',')).forEach(el => el.remove());
-                }""")
-            except Exception:
-                pass
+                    # Check for streaming manifests or video sources
+                    stream_priority = _classify_stream_url(req_url)
 
-            def _sweep_frames(include_subtitles: bool = True):
-                """Sweep all frames for player streams, subtitles, and obfuscated configurations."""
-                from urllib.parse import urlparse
-                for frame in page.frames:
-                    frame_netloc = urlparse(frame.url).netloc
-                    frame_headers = {"referer": frame.url, "origin": f"https://{frame_netloc}"} if frame_netloc else {"referer": frame.url}
+                    # Check for subtitle files (.vtt / .srt or subtitle tracks), ignoring storyboard thumbnails
+                    is_thumbnail_vtt = "thumbnail" in lower_url or "sprite" in lower_url or "preview" in lower_url
+                    is_sub = not is_thumbnail_vtt and (
+                        any(ext in lower_url for ext in [".vtt", ".srt"]) or (
+                            any(tag in lower_url for tag in ["/subs/", "/subtitles/", "sub_en", "eng.vtt", "caption"])
+                            and stream_priority is None
+                        )
+                    )
 
+                    if is_sub and stream_priority is None:
+                        headers = dict(request.headers)
+                        lang = "en"
+                        label = "English"
+                        if any(x in lower_url for x in ["ind", "indo", "id."]):
+                            lang, label = "id", "Indonesian"
+                        elif any(x in lower_url for x in ["spa", "es."]):
+                            lang, label = "es", "Spanish"
+                        elif any(x in lower_url for x in ["fra", "fr."]):
+                            lang, label = "fr", "French"
+                        elif any(x in lower_url for x in ["tha", "th."]):
+                            lang, label = "th", "Thai"
+                        elif any(x in lower_url for x in ["ara", "ar."]):
+                            lang, label = "ar", "Arabic"
+                        elif any(x in lower_url for x in ["por", "pt."]):
+                            lang, label = "pt", "Portuguese"
+                        elif any(x in lower_url for x in ["ger", "de."]):
+                            lang, label = "de", "German"
+                        elif any(x in lower_url for x in ["ita", "it."]):
+                            lang, label = "it", "Italian"
+                        elif any(x in lower_url for x in ["rus", "ru."]):
+                            lang, label = "ru", "Russian"
+                        elif any(x in lower_url for x in ["vie", "vi."]):
+                            lang, label = "vi", "Vietnamese"
+                        elif any(x in lower_url for x in ["jpn", "ja.", "japan"]):
+                            lang, label = "ja", "Japanese"
+
+                        if not any(s["url"] == req_url for s in captured_subtitles):
+                            captured_subtitles.append({
+                                "url": req_url,
+                                "lang": lang,
+                                "label": label,
+                                "referer": headers.get("referer"),
+                                "headers": headers,
+                                "default": (lang == "en")
+                            })
+
+                    if stream_priority is not None and not any(s["url"] == req_url for s in captured_streams):
+                        headers = dict(request.headers)
+                        captured_streams.append({
+                            "url": req_url,
+                            "priority": stream_priority,
+                            "referer": headers.get("referer"),
+                            "headers": headers,
+                        })
+
+                page.on("request", handle_request)
+
+                def handle_response(response):
                     try:
-                        p_val = frame.evaluate("() => window.__P")
-                        if p_val and isinstance(p_val, str):
-                            raw = base64.b64decode(p_val)
-                            key = b'otaku-embed-v1'
-                            xored = bytes(b ^ key[i % len(key)] for i, b in enumerate(raw))
-                            p_data = json.loads(xored.decode('utf-8'))
-                            p_src = p_data.get("src")
-                            if p_src and not any(s["url"] == p_src for s in captured_streams):
+                        raw_url = response.url
+                        resp_url = raw_url.lower()
+                        if any(bad in resp_url for bad in _AD_BLOCKLIST):
+                            return
+
+                        ctype = response.headers.get("content-type", "").lower()
+                        path_part = resp_url.split("#", 1)[0].split("?", 1)[0]
+
+                        # Detect direct video responses by Content-Type (mp4/webm)
+                        if response.status in (200, 206) and any(ct in ctype for ct in ("video/mp4", "video/webm", "video/x-m4v")):
+                            req_headers = dict(response.request.headers)
+                            if not any(s["url"] == raw_url for s in captured_streams):
                                 captured_streams.append({
-                                    "url": p_src,
-                                    "priority": 1,
-                                    "referer": frame.url,
-                                    "headers": frame_headers,
+                                    "url": raw_url,
+                                    "priority": 4,
+                                    "referer": req_headers.get("referer"),
+                                    "headers": req_headers,
                                 })
-                            if include_subtitles:
-                                for sub in p_data.get("subtitles") or []:
-                                    sub_src = sub.get("src")
-                                    if not sub_src:
-                                        continue
-                                    raw_lbl = str(sub.get("label") or "").strip()
-                                    s_lang = sub.get("lang") or "en"
-                                    if raw_lbl.lower() in ("eng", "en"):
-                                        s_lang = "en"
-                                    elif raw_lbl.lower() in ("ind", "id"):
-                                        s_lang = "id"
-                                    elif raw_lbl.lower() in ("tha", "th"):
-                                        s_lang = "th"
-                                    is_def = sub.get("default", False) or (raw_lbl.lower() in ("eng", "english"))
-                                    sub_entry = {
-                                        "url": sub_src,
-                                        "lang": s_lang,
-                                        "label": raw_lbl or "English",
-                                        "default": bool(is_def),
-                                        "referer": frame.url,
-                                        "headers": frame_headers,
-                                    }
-                                    existing = next((s for s in captured_subtitles if s["url"] == sub_src), None)
-                                    if existing:
-                                        existing.update(sub_entry)
-                                    else:
-                                        captured_subtitles.append(sub_entry)
+
+                        # Detect extensionless HLS (#EXTM3U) or DASH (<MPD) manifests by response content/type
+                        is_static_asset = any(
+                            path_part.endswith(ext)
+                            for ext in _SEGMENT_EXTS
+                        )
+                        cl_header = response.headers.get("content-length")
+                        too_large = cl_header and cl_header.isdigit() and int(cl_header) > 2_000_000
+                        if response.status in (200, 206) and not is_static_asset and not too_large and (
+                            any(k in ctype for k in ("mpegurl", "m3u8", "dash+xml"))
+                            or ("text/plain" in ctype)
+                            or ("application/octet-stream" in ctype)
+                            or ("/pl/" in resp_url)
+                        ):
+                            try:
+                                body = response.text()
+                                stripped = body.lstrip()
+                                if stripped.startswith("#EXTM3U") or "<MPD" in stripped[:400]:
+                                    req_headers = dict(response.request.headers)
+                                    is_master = ("#EXT-X-STREAM-INF" in body) or ("<MPD" in stripped[:400])
+                                    priority = 1 if is_master else 2
+                                    if not any(s["url"] == raw_url for s in captured_streams):
+                                        captured_streams.append({
+                                            "url": raw_url,
+                                            "priority": priority,
+                                            "referer": req_headers.get("referer"),
+                                            "headers": req_headers,
+                                        })
+                            except Exception:
+                                pass
+
+                        # Extract stream URLs & subtitle tracks from player JSON API responses
+                        if response.status == 200 and not too_large and ("json" in ctype or any(k in resp_url for k in ["/sources", "/servers", "/stream/", "/sub", "tracks", "/ajax/", "/embed/", "/api/", "/player"])):
+                            if "json" in ctype or "text" in ctype:
+                                text = response.text()
+                                if any(tok in text for tok in (".m3u8", ".mpd", "master.txt", "sources", "tracks", "subtitles", ".vtt")):
+                                    import json as json_mod
+                                    try:
+                                        data = json_mod.loads(text)
+                                        req_headers = dict(response.request.headers)
+                                        api_ref = req_headers.get("referer") or page.url or nav_url
+                                        for stream_cand in _extract_streams_from_json(data, api_ref, req_headers):
+                                            if not any(s["url"] == stream_cand["url"] for s in captured_streams):
+                                                captured_streams.append(stream_cand)
+
+                                        tracks = data.get("tracks") or data.get("subtitles") or [] if isinstance(data, dict) else []
+                                        if isinstance(tracks, list):
+                                            for tr in tracks:
+                                                if isinstance(tr, dict):
+                                                    tr_url = tr.get("file") or tr.get("src") or tr.get("url")
+                                                    if tr_url and any(ext in tr_url.lower() for ext in [".vtt", ".srt", "sub"]):
+                                                        tr_lang = tr.get("lang") or tr.get("language") or tr.get("label") or "en"
+                                                        tr_label = tr.get("label") or tr.get("name") or tr_lang
+                                                        is_def = tr.get("default", False) or (str(tr_lang).lower() in ("en", "eng", "english"))
+                                                        if not any(s["url"] == tr_url for s in captured_subtitles):
+                                                            captured_subtitles.append({
+                                                                "url": tr_url,
+                                                                "lang": tr_lang,
+                                                                "label": tr_label,
+                                                                "default": bool(is_def),
+                                                                "referer": api_ref,
+                                                                "headers": req_headers,
+                                                            })
+                                    except Exception:
+                                        pass
                     except Exception:
                         pass
 
+                page.on("response", handle_response)
+
+                nav_ok = False
+                for goto_attempt in range(3):
+                    if cancel_event and cancel_event.is_set():
+                        break
                     try:
-                        dom_info = frame.evaluate("""() => {
-                            let streams = [];
-                            let tracks = [];
-                            if (window.jwplayer) {
-                                try {
-                                    const pl = window.jwplayer().getPlaylist();
-                                    if (pl && pl[0]) {
-                                        if (pl[0].file) streams.push(pl[0].file);
-                                        if (Array.isArray(pl[0].sources)) {
-                                            for (const s of pl[0].sources) {
-                                                if (s && (s.file || s.src)) streams.push(s.file || s.src);
-                                            }
-                                        }
-                                        if (Array.isArray(pl[0].tracks)) {
-                                            for (const t of pl[0].tracks) {
-                                                if (t.file) tracks.push({src: t.file, label: t.label || '', default: !!t.default, kind: t.kind || ''});
-                                            }
-                                        }
-                                    }
-                                } catch(e) {}
-                            }
-                            document.querySelectorAll('video, video source').forEach(el => {
-                                const src = el.currentSrc || el.src || el.getAttribute('src');
-                                if (src && !src.startsWith('blob:')) streams.push(src);
-                            });
-                            document.querySelectorAll('track').forEach(t => {
-                                if (t.src) tracks.push({src: t.src, label: t.label || '', lang: t.srclang || '', default: t.default, kind: t.kind || ''});
-                            });
-                            let scriptText = '';
-                            document.querySelectorAll('script:not([src])').forEach(sc => {
-                                if (sc.textContent && (sc.textContent.includes('.m3u8') || sc.textContent.includes('.mpd') || sc.textContent.includes('master.txt'))) {
-                                    scriptText += '\\n' + sc.textContent;
-                                }
-                            });
-                            return {streams, tracks, scriptText};
-                        }""")
-                        if isinstance(dom_info, dict):
-                            for st_url in dom_info.get("streams") or []:
-                                prio = _classify_stream_url(st_url)
-                                if prio is not None and not any(s["url"] == st_url for s in captured_streams):
+                        goto_kwargs = {"timeout": timeout * 1000, "wait_until": "domcontentloaded"}
+                        if direct_info and nav_referer:
+                            goto_kwargs["referer"] = nav_referer
+                        page.goto(nav_url, **goto_kwargs)
+                        if not (page.url or "").startswith("chrome-error://"):
+                            nav_ok = True
+                            break
+                    except Exception:
+                        pass
+                    page.wait_for_timeout(1000)
+                if not nav_ok and not captured_streams:
+                    return None
+
+                if not preserve_resolved_title:
+                    try:
+                        raw_title = page.title()
+                        page_title = clean_page_title(raw_title)
+                    except Exception:
+                        page_title = ""
+
+                start_time = time.time()
+                last_action_time = 0.0
+
+                def click_interstitials():
+                    clicked = False
+                    try:
+                        if page.url.startswith("chrome-error://"):
+                            return False
+                        for sel in [
+                            'button:has-text("Continue to")', 'a:has-text("Continue to")',
+                            'button:has-text("Continue")', 'a:has-text("Continue")',
+                            'button:has-text("Proceed")', 'a:has-text("Proceed")',
+                            '#b'
+                        ]:
+                            btn = page.locator(sel).first
+                            if btn.is_visible(timeout=800) and btn.is_enabled(timeout=800):
+                                btn.click(force=True, timeout=800)
+                                page.wait_for_timeout(500)
+                                clicked = True
+                                break
+                    except Exception:
+                        pass
+                    return clicked
+
+                # Handle multi-step interstitials (e.g. Cineb 2-step quick checks)
+                for _ in range(5):
+                    if cancel_event and cancel_event.is_set():
+                        break
+                    if not click_interstitials():
+                        page.wait_for_timeout(300)
+                        if not click_interstitials():
+                            break
+
+                # Neutralize transparent ad-clickjack overlays
+                try:
+                    page.evaluate("""() => {
+                        const adSelectors = [
+                            '#lkyib', '#xchmfb4', '[id^="container-"]',
+                            'div[style*="z-index: 2147483647"]',
+                            'div[style*="z-index: 999999"]',
+                            'div[style*="z-index: 100000"]',
+                            'a[target="_blank"][style*="position: fixed"]',
+                            'a[target="_blank"][style*="position: absolute"]'
+                        ];
+                        document.querySelectorAll(adSelectors.join(',')).forEach(el => el.remove());
+                    }""")
+                except Exception:
+                    pass
+
+                def _sweep_frames(include_subtitles: bool = True):
+                    """Sweep all frames (including Shadow DOM) for player streams, subtitles, and obfuscated configurations."""
+                    for frame in page.frames:
+                        frame_netloc = urlparse(frame.url).netloc
+                        frame_headers = {"referer": frame.url, "origin": f"https://{frame_netloc}"} if frame_netloc else {"referer": frame.url}
+
+                        try:
+                            p_val = frame.evaluate("() => window.__P")
+                            if p_val and isinstance(p_val, str):
+                                raw = base64.b64decode(p_val)
+                                key = b'otaku-embed-v1'
+                                xored = bytes(b ^ key[i % len(key)] for i, b in enumerate(raw))
+                                p_data = json.loads(xored.decode('utf-8'))
+                                p_src = p_data.get("src")
+                                if p_src and not any(s["url"] == p_src for s in captured_streams):
                                     captured_streams.append({
-                                        "url": st_url,
-                                        "priority": prio,
+                                        "url": p_src,
+                                        "priority": 1,
                                         "referer": frame.url,
                                         "headers": frame_headers,
                                     })
-                            script_text = dom_info.get("scriptText") or ""
-                            if script_text:
-                                for match_url in _STREAM_URL_RE.findall(script_text):
-                                    prio = _classify_stream_url(match_url)
-                                    if prio is not None and not any(s["url"] == match_url for s in captured_streams):
+                                if include_subtitles:
+                                    for sub in p_data.get("subtitles") or []:
+                                        sub_src = sub.get("src")
+                                        if not sub_src:
+                                            continue
+                                        raw_lbl = str(sub.get("label") or "").strip()
+                                        s_lang = sub.get("lang") or "en"
+                                        if raw_lbl.lower() in ("eng", "en"):
+                                            s_lang = "en"
+                                        elif raw_lbl.lower() in ("ind", "id"):
+                                            s_lang = "id"
+                                        elif raw_lbl.lower() in ("tha", "th"):
+                                            s_lang = "th"
+                                        is_def = sub.get("default", False) or (raw_lbl.lower() in ("eng", "english"))
+                                        sub_entry = {
+                                            "url": sub_src,
+                                            "lang": s_lang,
+                                            "label": raw_lbl or "English",
+                                            "default": bool(is_def),
+                                            "referer": frame.url,
+                                            "headers": frame_headers,
+                                        }
+                                        existing = next((s for s in captured_subtitles if s["url"] == sub_src), None)
+                                        if existing:
+                                            existing.update(sub_entry)
+                                        else:
+                                            captured_subtitles.append(sub_entry)
+                        except Exception:
+                            pass
+
+                        try:
+                            dom_info = frame.evaluate("""() => {
+                                let streams = [];
+                                let tracks = [];
+                                function queryAllDeep(selector, root = document) {
+                                    let res = Array.from(root.querySelectorAll(selector));
+                                    root.querySelectorAll('*').forEach(el => {
+                                        if (el.shadowRoot) {
+                                            res = res.concat(queryAllDeep(selector, el.shadowRoot));
+                                        }
+                                    });
+                                    return res;
+                                }
+                                if (window.jwplayer) {
+                                    try {
+                                        const pl = window.jwplayer().getPlaylist();
+                                        if (pl && pl[0]) {
+                                            if (pl[0].file) streams.push(pl[0].file);
+                                            if (Array.isArray(pl[0].sources)) {
+                                                for (const s of pl[0].sources) {
+                                                    if (s && (s.file || s.src)) streams.push(s.file || s.src);
+                                                }
+                                            }
+                                            if (Array.isArray(pl[0].tracks)) {
+                                                for (const t of pl[0].tracks) {
+                                                    if (t.file) tracks.push({src: t.file, label: t.label || '', default: !!t.default, kind: t.kind || ''});
+                                                }
+                                            }
+                                        }
+                                    } catch(e) {}
+                                }
+                                queryAllDeep('video, video source').forEach(el => {
+                                    const src = el.currentSrc || el.src || el.getAttribute('src');
+                                    if (src && !src.startsWith('blob:')) streams.push(src);
+                                });
+                                queryAllDeep('track').forEach(t => {
+                                    if (t.src) tracks.push({src: t.src, label: t.label || '', lang: t.srclang || '', default: t.default, kind: t.kind || ''});
+                                });
+                                let scriptText = '';
+                                document.querySelectorAll('script:not([src])').forEach(sc => {
+                                    if (sc.textContent && (sc.textContent.includes('.m3u8') || sc.textContent.includes('.mpd') || sc.textContent.includes('master.txt'))) {
+                                        scriptText += '\\n' + sc.textContent;
+                                    }
+                                });
+                                return {streams, tracks, scriptText};
+                            }""")
+                            if isinstance(dom_info, dict):
+                                for st_url in dom_info.get("streams") or []:
+                                    prio = _classify_stream_url(st_url)
+                                    if prio is not None and not any(s["url"] == st_url for s in captured_streams):
                                         captured_streams.append({
-                                            "url": match_url,
+                                            "url": st_url,
                                             "priority": prio,
                                             "referer": frame.url,
                                             "headers": frame_headers,
                                         })
-                            if include_subtitles:
-                                for tr in dom_info.get("tracks") or []:
-                                    t_src = tr.get("src")
-                                    if not t_src:
-                                        continue
-                                    existing = next((s for s in captured_subtitles if s["url"] == t_src), None)
-                                    tr_label = tr.get("label") or "English"
-                                    tr_lang = tr.get("lang") or "en"
-                                    if existing:
-                                        if tr.get("label"):
-                                            existing["label"] = tr_label
-                                        if tr.get("lang"):
-                                            existing["lang"] = tr_lang
-                                        if "default" in tr:
-                                            existing["default"] = bool(tr.get("default"))
-                                    else:
-                                        captured_subtitles.append({
-                                            "url": t_src,
-                                            "lang": tr_lang,
-                                            "label": tr_label,
-                                            "default": bool(tr.get("default", False)),
-                                            "referer": frame.url,
-                                            "headers": {"referer": frame.url}
-                                        })
-                    except Exception:
-                        pass
+                                script_text = dom_info.get("scriptText") or ""
+                                if script_text:
+                                    for match_url in _STREAM_URL_RE.findall(script_text):
+                                        prio = _classify_stream_url(match_url)
+                                        if prio is not None and not any(s["url"] == match_url for s in captured_streams):
+                                            captured_streams.append({
+                                                "url": match_url,
+                                                "priority": prio,
+                                                "referer": frame.url,
+                                                "headers": frame_headers,
+                                            })
+                                if include_subtitles:
+                                    for tr in dom_info.get("tracks") or []:
+                                        t_src = tr.get("src")
+                                        if not t_src:
+                                            continue
+                                        existing = next((s for s in captured_subtitles if s["url"] == t_src), None)
+                                        tr_label = tr.get("label") or "English"
+                                        tr_lang = tr.get("lang") or "en"
+                                        if existing:
+                                            if tr.get("label"):
+                                                existing["label"] = tr_label
+                                            if tr.get("lang"):
+                                                existing["lang"] = tr_lang
+                                            if "default" in tr:
+                                                existing["default"] = bool(tr.get("default"))
+                                        else:
+                                            captured_subtitles.append({
+                                                "url": t_src,
+                                                "lang": tr_lang,
+                                                "label": tr_label,
+                                                "default": bool(tr.get("default", False)),
+                                                "referer": frame.url,
+                                                "headers": {"referer": frame.url}
+                                            })
+                        except Exception:
+                            pass
 
-            priority2_seen_at: Optional[float] = None
-            while time.time() - start_time < timeout:
-                has_master = any(s["priority"] <= 1 for s in captured_streams)
-                has_variant = any(s["priority"] <= 2 for s in captured_streams)
-
-                if has_master:
-                    if captured_subtitles:
+                priority2_seen_at: Optional[float] = None
+                while time.time() - start_time < timeout:
+                    if cancel_event and cancel_event.is_set():
                         break
-                    for _ in range(4):
-                        page.wait_for_timeout(500)
+
+                    has_master = any(s["priority"] <= 1 for s in captured_streams)
+                    has_variant = any(s["priority"] <= 2 for s in captured_streams)
+
+                    if has_master:
                         if captured_subtitles:
                             break
-                    break
-
-                if has_variant:
-                    if priority2_seen_at is None:
-                        priority2_seen_at = time.time()
-                    elif time.time() - priority2_seen_at >= 2.0:
+                        for _ in range(4):
+                            if cancel_event and cancel_event.is_set():
+                                break
+                            page.wait_for_timeout(500)
+                            if captured_subtitles:
+                                break
                         break
 
-                # Update page title if changed after interstitials or within frames
-                try:
-                    curr_title = clean_page_title(page.title())
-                    if curr_title and curr_title.lower() not in ("quick check", "just a moment...", ""):
-                        page_title = curr_title
-                except Exception:
-                    pass
+                    if has_variant:
+                        if priority2_seen_at is None:
+                            priority2_seen_at = time.time()
+                        elif time.time() - priority2_seen_at >= 2.0:
+                            break
 
-                if not page_title or page_title.lower() in ("quick check", "just a moment...", "player"):
-                    for frame in page.frames:
+                    # Update page title if changed after interstitials, without clobbering resolved episode titles
+                    if not preserve_resolved_title:
                         try:
-                            ft = frame.title()
-                            if ft and "player" not in ft.lower() and "quick check" not in ft.lower():
-                                cft = clean_page_title(ft)
-                                if cft:
-                                    page_title = cft
-                                    break
+                            raw_t = page.title()
+                            raw_l = raw_t.lower()
+                            if any(cf in raw_l for cf in ("just a moment", "attention required", "verify you are human")):
+                                cloudflare_challenge_seen = True
+                            curr_title = clean_page_title(raw_t)
+                            if curr_title and curr_title.lower() not in ("quick check", "just a moment...", "just a moment", "attention required", ""):
+                                page_title = curr_title
                         except Exception:
                             pass
 
-                # Periodically trigger player forms / buttons and sweep DOM/JS every 1.5s across all frames
-                if not captured_streams and (time.time() - last_action_time >= 1.5):
-                    last_action_time = time.time()
-                    click_interstitials()
+                        if not page_title or page_title.lower() in ("quick check", "just a moment...", "just a moment", "player"):
+                            for frame in page.frames:
+                                try:
+                                    ft = frame.title()
+                                    if ft and "player" not in ft.lower() and "quick check" not in ft.lower():
+                                        cft = clean_page_title(ft)
+                                        if cft:
+                                            page_title = cft
+                                            break
+                                except Exception:
+                                    pass
+
+                    # Keep interacting & sweeping until at least a manifest (priority <= 2) is captured
+                    # (so pre-roll ad .mp4 or audio-only streams do not stop playback triggering)
+                    if not has_variant and (time.time() - last_action_time >= 1.5):
+                        last_action_time = time.time()
+                        click_interstitials()
+                        _sweep_frames(include_subtitles=True)
+
+                        for frame in page.frames:
+                            try:
+                                if "challenges.cloudflare.com" in (frame.url or "").lower():
+                                    cloudflare_challenge_seen = True
+                                    continue
+                            except Exception:
+                                pass
+
+                            try:
+                                prof_btn = frame.locator('.select-prof-btn, .user-one, button:has-text("Person 1")').first
+                                if prof_btn.is_visible(timeout=80):
+                                    prof_btn.click(timeout=500, force=True)
+                            except Exception:
+                                pass
+
+                            try:
+                                srcdoc_btn = frame.locator('#bigPlay, .jw-bigplay, button[aria-label="Play"], button[type="submit"], button:has-text("Play"), #modal-play, button:has-text("Resume"), button:has-text("Watch")').first
+                                if srcdoc_btn.is_visible(timeout=150):
+                                    srcdoc_btn.click(force=True, timeout=500)
+                            except Exception:
+                                pass
+
+                            try:
+                                frame.evaluate("""() => {
+                                    const skip = document.querySelector('.pum-skip, button.pum-close');
+                                    if (skip) skip.click();
+                                    document.querySelectorAll('.pum-overlay, div[style*="2147483647"]').forEach(el => el.remove());
+                                    const forms = document.querySelectorAll('form[action*="/api/go"], form[action*="player"], form[action*="embed"]');
+                                    for (const f of forms) {
+                                        try { f.submit(); return; } catch(e) {}
+                                    }
+                                    const selectors = [
+                                        '#bigPlay', '.jw-bigplay', '#poster', '#player',
+                                        '.jw-display-icon-display', '.jw-preview',
+                                        'button[class*="play" i]', '[aria-label*="play" i]', '.vjs-big-play-button',
+                                        '.play-btn', 'video'
+                                    ];
+                                    for (const sel of selectors) {
+                                        const el = document.querySelector(sel);
+                                        if (el) {
+                                            try { el.click(); return; } catch(e) {}
+                                        }
+                                    }
+                                }""")
+                            except Exception:
+                                pass
+
+                            try:
+                                p_btn = frame.locator(
+                                    "#bigPlay, .jw-bigplay, button[class*='play' i], [aria-label*='play' i], "
+                                    ".jw-display-icon-display, .vjs-big-play-button, "
+                                    ".play-btn, #player, #iframe-embed, video"
+                                ).first
+                                if p_btn.is_visible(timeout=80):
+                                    p_btn.click(timeout=500, force=True)
+                            except Exception:
+                                pass
+
+                    page.wait_for_timeout(500)
+
+                # Final sweep across all frames for late subtitles or embedded stream configs
+                if not (cancel_event and cancel_event.is_set()):
                     _sweep_frames(include_subtitles=True)
 
-                    for frame in page.frames:
-                        try:
-                            # Auto-dismiss profile modal on Netout / streaming portals
-                            prof_btn = frame.locator('.select-prof-btn, .user-one, button:has-text("Person 1")').first
-                            if prof_btn.is_visible(timeout=80):
-                                prof_btn.click(timeout=500, force=True)
-                        except Exception:
-                            pass
-
-                        # Directly click srcdoc / iframe / poster play buttons (e.g. Cineb/Flixhub player poster button)
-                        try:
-                            srcdoc_btn = frame.locator('#bigPlay, .jw-bigplay, button[aria-label="Play"], button[type="submit"], button:has-text("Play"), #modal-play, button:has-text("Resume"), button:has-text("Watch")').first
-                            if srcdoc_btn.is_visible(timeout=150):
-                                srcdoc_btn.click(force=True, timeout=500)
-                        except Exception:
-                            pass
-
-                        try:
-                            # Dismiss ad modals, submit player API forms, or click play buttons via JS
-                            frame.evaluate("""() => {
-                                const skip = document.querySelector('.pum-skip, button.pum-close');
-                                if (skip) skip.click();
-                                document.querySelectorAll('.pum-overlay, div[style*="2147483647"]').forEach(el => el.remove());
-                                const forms = document.querySelectorAll('form[action*="/api/go"], form[action*="player"], form[action*="embed"]');
-                                for (const f of forms) {
-                                    try { f.submit(); return; } catch(e) {}
-                                }
-                                const selectors = [
-                                    '#bigPlay', '.jw-bigplay', '#poster', '#player',
-                                    '.jw-display-icon-display', '.jw-preview',
-                                    'button[class*="play" i]', '[aria-label*="play" i]', '.vjs-big-play-button',
-                                    '.play-btn', 'video'
-                                ];
-                                for (const sel of selectors) {
-                                    const el = document.querySelector(sel);
-                                    if (el) {
-                                        try { el.click(); return; } catch(e) {}
-                                    }
-                                }
-                            }""")
-                        except Exception:
-                            pass
-
-                        # Also attempt click with force=True to bypass transparent overlays
-                        try:
-                            p_btn = frame.locator(
-                                "#bigPlay, .jw-bigplay, button[class*='play' i], [aria-label*='play' i], "
-                                ".jw-display-icon-display, .vjs-big-play-button, "
-                                ".play-btn, #player, #iframe-embed, video"
-                            ).first
-                            if p_btn.is_visible(timeout=80):
-                                p_btn.click(timeout=500, force=True)
-                        except Exception:
-                            pass
-
-                page.wait_for_timeout(500)
-
-            # Final sweep across all frames for late subtitles or embedded stream configs
-            _sweep_frames(include_subtitles=True)
-
-            # Persist any newly resolved cookies
-            try:
-                from series_detector import _domain_cookies, _save_domain_cookies
-                from urllib.parse import urlparse
-                orig_domain = urlparse(page_url).netloc.split(':')[0]
-                cks = context.cookies()
-                if cks and orig_domain:
-                    _domain_cookies.setdefault(orig_domain, {}).update({
-                        ck['name']: ck['value'] for ck in cks if ck.get('name') and ck.get('value')
-                    })
-                    _save_domain_cookies()
-            except Exception:
-                pass
-
-            browser.close()
+                # Persist all newly resolved cookies across all domains and attach to return payload
+                try:
+                    all_cookies = context.cookies() or []
+                    if all_cookies:
+                        import series_detector
+                        cookie_lock = getattr(series_detector, "_COOKIE_LOCK", None)
+                        if cookie_lock:
+                            with cookie_lock:
+                                for ck in all_cookies:
+                                    dom = (ck.get("domain") or "").lstrip(".")
+                                    if dom and ck.get("name") and ck.get("value"):
+                                        series_detector._domain_cookies.setdefault(dom, {})[ck["name"]] = ck["value"]
+                            series_detector._save_domain_cookies()
+                        else:
+                            for ck in all_cookies:
+                                dom = (ck.get("domain") or "").lstrip(".")
+                                if dom and ck.get("name") and ck.get("value"):
+                                    series_detector._domain_cookies.setdefault(dom, {})[ck["name"]] = ck["value"]
+                            series_detector._save_domain_cookies()
+                except Exception:
+                    pass
+            finally:
+                try:
+                    browser.close()
+                except Exception:
+                    pass
 
     except Exception as e:
         print(f"⚠️  Sniffer encountered an error: {e}")
@@ -1047,7 +1383,17 @@ def sniff_stream(page_url: str, timeout: int = 35) -> Optional[Dict[str, Any]]:
     finally:
         _SNIFFER_SEMAPHORE.release()
 
+    if cancel_event and cancel_event.is_set():
+        return None
+
     if not captured_streams:
+        if cloudflare_challenge_seen:
+            return {
+                "stream_url": None,
+                "cloudflare_challenge": True,
+                "title": page_title,
+                "cookies": all_cookies,
+            }
         return None
 
     # Pick the highest priority captured stream (e.g. master.m3u8 first)
@@ -1060,6 +1406,7 @@ def sniff_stream(page_url: str, timeout: int = 35) -> Optional[Dict[str, Any]]:
         "title": page_title,
         "referer": chosen.get("referer") or page_url,
         "headers": chosen.get("headers") or {},
+        "cookies": all_cookies,
         "ip_version": get_token_ip_version(stream_url),
         "subtitles": captured_subtitles,
     }

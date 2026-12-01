@@ -115,11 +115,21 @@ class TestWebStudioEndpoints(unittest.TestCase):
 
     @patch("browser_launcher.close_browser", return_value=True)
     @patch("yt_dlp.cookies.extract_cookies_from_browser", return_value=[])
-    def test_extract_cookies_auto_closes_browser(self, mock_extract, mock_close):
-        """extract_and_export_browser_cookies closes the browser before extracting cookies."""
+    def test_extract_cookies_does_not_kill_running_browser_on_clean_read(self, mock_extract, mock_close):
+        """extract_and_export_browser_cookies extracts without killing the user's browser when unlocked."""
         from download import extract_and_export_browser_cookies
         extract_and_export_browser_cookies("chrome")
-        mock_close.assert_called_once_with("chrome")
+        mock_extract.assert_called_once_with("chrome")
+        mock_close.assert_not_called()
+
+    @patch("browser_launcher.close_browser", return_value=True)
+    @patch("yt_dlp.cookies.extract_cookies_from_browser", side_effect=[PermissionError("database is locked"), []])
+    def test_extract_cookies_retries_safely_on_lock(self, mock_extract, mock_close):
+        """extract_and_export_browser_cookies only closes app-launched browser processes on SQLite lock."""
+        from download import extract_and_export_browser_cookies
+        extract_and_export_browser_cookies("chrome")
+        mock_close.assert_called_once_with("chrome", force_kill_all=False)
+        self.assertEqual(mock_extract.call_count, 2)
 
 
 if __name__ == "__main__":
