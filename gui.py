@@ -481,13 +481,21 @@ class DownloadWorkerThread(QThread):
                 except Exception as exc:
                     return {"url": single_url, "success": False, "message": f"Error: {exc}"}
 
-            with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
+            first_u = self.urls[0][0] if isinstance(self.urls[0], tuple) else self.urls[0]
+            first_domain = (urlparse(first_u).netloc or '').split(':')[0].lower()
+            is_native_batch = any(d in first_domain for d in (
+                'youtube.com', 'youtu.be', 'vimeo.com', 'twitch.tv',
+                'twitter.com', 'x.com', 'tiktok.com', 'instagram.com', 'soundcloud.com'
+            ))
+            effective_workers = min(self.max_workers, 2) if (len(self.urls) > 3 and not is_native_batch) else self.max_workers
+
+            with ThreadPoolExecutor(max_workers=effective_workers) as executor:
                 future_to_url = {}
                 for i, u in enumerate(self.urls):
                     if self.cancel_event.is_set():
                         break
                     if i > 0 and len(self.urls) > 1:
-                        time.sleep(0.35)
+                        time.sleep(1.5 if (len(self.urls) > 3 and not is_native_batch) else 0.35)
                     fut = executor.submit(_worker, i, u)
                     future_to_url[fut] = (u[0] if isinstance(u, tuple) else u)
 

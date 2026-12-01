@@ -904,8 +904,9 @@ def check_episode_exists(url: str, pattern: Optional[EpisodePattern] = None, tim
         except Exception:
             return False
 
-    # Try with curl_cffi first (bypasses Cloudflare)
+    # Try with curl_cffi first (bypasses Cloudflare), with rate-limit backoff retry
     try:
+        import time
         from curl_cffi import requests as c_requests
         from curl_cffi.curl import CurlOpt
         doh_ip = resolve_doh_ip(domain)
@@ -913,15 +914,19 @@ def check_episode_exists(url: str, pattern: Optional[EpisodePattern] = None, tim
         if doh_ip:
             curl_opts[CurlOpt.RESOLVE] = [f"{domain}:443:{doh_ip}"]
         cookies = _domain_cookies.get(domain, {})
-        resp = c_requests.get(url, impersonate="chrome", timeout=timeout, cookies=cookies, allow_redirects=True, curl_options=curl_opts)
-        if resp.status_code == 200:
-            final_path = (urlparse(resp.url).path or '').strip()
-            if final_path in ('', '/', '/index.html', '/index.php'):
-                return False
-            if is_soft_404_or_home(resp.text, url, pattern):
-                return False
-            return True
-        return False
+        for attempt in range(2):
+            resp = c_requests.get(url, impersonate="chrome", timeout=timeout, cookies=cookies, allow_redirects=True, curl_options=curl_opts)
+            if resp.status_code == 200:
+                final_path = (urlparse(resp.url).path or '').strip()
+                if final_path in ('', '/', '/index.html', '/index.php'):
+                    return False
+                if is_soft_404_or_home(resp.text, url, pattern):
+                    return False
+                return True
+            if resp.status_code in (403, 429, 503) and attempt == 0:
+                time.sleep(1.5)
+                continue
+            return False
     except Exception:
         pass
 
@@ -993,9 +998,10 @@ def probe_series_range(
         pass
 
     # Step 2: Fallback to probing downwards and upwards via HTTP checks
+    import time
     from concurrent.futures import ThreadPoolExecutor
 
-    batch_size = 5
+    batch_size = 3
 
     # 1. Probe downwards to find starting episode (usually episode 1)
     min_ep = current
@@ -1042,6 +1048,7 @@ def probe_series_range(
                 if stopped:
                     break
                 ep_cursor = batch_start - 1
+                time.sleep(0.4)
     elif current == 1:
         if check_episode_exists(pattern.format_url(0), pattern=pattern):
             min_ep = 0
@@ -1084,6 +1091,7 @@ def probe_series_range(
             if stopped:
                 break
             ep_start = batch_end
+            time.sleep(0.4)
 
     if return_titles:
         return min_ep, max_ep, ep_titles
@@ -1276,3 +1284,68 @@ def probe_all_seasons(pattern: EpisodePattern, max_forward_episodes: int = 50) -
         seasons=sorted_seasons,
         poster_url=poster_url
     )
+
+
+def detect_series_from_page(url: str) -> Optional[EpisodePattern]:
+    """
+    Detect an EpisodePattern either directly from the URL or, if the URL is a
+    series overview/landing page without an episode number, by scanning the page's
+    links for episode URLs on the same host.
+    """
+    direct = detect_episode_pattern(url)
+    if direct:
+        return direct
+
+    if not url or not isinstance(url, str):
+        return None
+    try:
+        parsed = urlparse(url)
+    except Exception:
+        return None
+
+    domain = (parsed.netloc or '').split(':')[0].lower()
+    if not domain or any(ex in domain for ex in EXCLUDED_DOMAINS):
+        return None
+
+    html = fetch_page_html(url)
+    if not html:
+        return None
+
+    from urllib.parse import urljoin
+    import html as html_lib
+
+    # Extract meaningful slug tokens from the landing page URL to prefer matching series links
+    page_tokens = {
+        tok for tok in re.split(r'[-_/\W]+', (parsed.path or '').lower())
+        if len(tok) >= 3 and tok not in ('watch', 'anime', 'series', 'show', 'tv', 'html', 'php')
+    }
+
+    best_match: Optional[Tuple[int, int, EpisodePattern]] = None
+    seen_hrefs = set()
+
+    for m in re.finditer(r'<a[^>]+href=["\']([^"\'#]+)["\']', html, re.I):
+        raw_href = html_lib.unescape(m.group(1).strip())
+        if not raw_href or raw_href.startswith(('javascript:', 'mailto:', 'tel:')):
+            continue
+        abs_url = urljoin(url, raw_href)
+        if abs_url in seen_hrefs:
+            continue
+        seen_hrefs.add(abs_url)
+
+        cand_parsed = urlparse(abs_url)
+        cand_domain = (cand_parsed.netloc or '').split(':')[0].lower()
+        if cand_domain != domain:
+            continue
+
+        cand_pattern = detect_episode_pattern(abs_url)
+        if not cand_pattern:
+            continue
+
+        cand_path_lower = (cand_parsed.path or '').lower()
+        overlap = sum(1 for tok in page_tokens if tok in cand_path_lower)
+        # Prefer links that share slug tokens with the landing page, then lowest episode number
+        score = (-overlap, cand_pattern.current_episode)
+        if best_match is None or score < (best_match[0], best_match[1]):
+            best_match = (score[0], score[1], cand_pattern)
+
+    return best_match[2] if best_match else None

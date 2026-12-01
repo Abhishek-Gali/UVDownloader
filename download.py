@@ -523,9 +523,10 @@ except ImportError:
         return False
 
 try:
-    from series_detector import detect_episode_pattern, probe_series_range, parse_range_string
+    from series_detector import detect_episode_pattern, detect_series_from_page, probe_series_range, parse_range_string
 except ImportError:
     detect_episode_pattern = None
+    detect_series_from_page = None
     probe_series_range = None
     parse_range_string = None
 
@@ -1829,17 +1830,25 @@ class StreamPrefetcher:
                 'youtube.com', 'youtu.be', 'vimeo.com', 'twitch.tv',
                 'twitter.com', 'x.com', 'tiktok.com', 'instagram.com', 'soundcloud.com'
             ])
-            is_direct = any(ext in target_url.lower() for ext in ('.m3u8', '.mpd', '.mp4', '.mkv'))
+            is_direct = _is_stream_manifest_url(target_url) or any(
+                ext in target_url.lower() for ext in ('.mp4', '.mkv')
+            )
             if is_native or is_direct:
                 continue
 
             with _STREAM_CACHE_LOCK:
+                # Enforce sliding-window buffer_size so we only stay 1-2 episodes ahead
+                # (prevents Cloudflare rate-limits and signed .m3u8 token expiration)
+                while len(_STREAM_CACHE) >= self.buffer_size and not self.stop_event.is_set():
+                    _STREAM_CACHE_COND.wait(timeout=1.0)
+                if self.stop_event.is_set():
+                    break
                 if target_url in _STREAM_CACHE:
                     continue
                 global _ACTIVE_PREFETCH_URL
                 _ACTIVE_PREFETCH_URL = target_url
 
-            # Small 2s pacing so active download workers get bandwidth priority
+            # Small 2s pacing so active download workers get bandwidth priority and avoid bursts
             for _ in range(20):
                 if self.stop_event.is_set():
                     break
@@ -1892,10 +1901,12 @@ def _execute_stream_sniff(
         sniff_result = None
         with _STREAM_CACHE_LOCK:
             if url in _STREAM_CACHE:
-                sniff_result = _STREAM_CACHE[url]
+                sniff_result = _STREAM_CACHE.pop(url, None)
+                _STREAM_CACHE_COND.notify_all()
             elif _ACTIVE_PREFETCH_URL == url:
                 _STREAM_CACHE_COND.wait(timeout=30.0)
-                sniff_result = _STREAM_CACHE.get(url)
+                sniff_result = _STREAM_CACHE.pop(url, None)
+                _STREAM_CACHE_COND.notify_all()
 
         if sniff_result and sniff_result.get('stream_url'):
             safe_print(f"⚡ [Thread {thread_id}] Instant stream resolved from background prefetcher (0s wait)!\n")
@@ -2936,25 +2947,29 @@ def download_content(
     else:
         active_progress_cb = progress_callback
 
+    first_u = urls[0][0] if isinstance(urls[0], tuple) else urls[0]
+    first_domain = (urlparse(first_u).netloc or '').split(':')[0].lower()
+    is_native_batch = any(d in first_domain for d in [
+        'youtube.com', 'youtu.be', 'vimeo.com', 'twitch.tv',
+        'twitter.com', 'x.com', 'tiktok.com', 'instagram.com', 'soundcloud.com'
+    ])
+    effective_workers = max_workers
+    if len(urls) > 3 and not is_native_batch and max_workers > 2:
+        effective_workers = 2
+        safe_print(f"🛡️ Long series ({len(urls)} items) on streaming host: pacing to {effective_workers} workers to avoid Cloudflare rate-limits.")
+
     prefetcher = None
-    if len(urls) > 1 and is_sniffer_available():
-        first_u = urls[0][0] if isinstance(urls[0], tuple) else urls[0]
-        first_domain = (urlparse(first_u).netloc or '').split(':')[0].lower()
-        is_native = any(d in first_domain for d in [
-            'youtube.com', 'youtu.be', 'vimeo.com', 'twitch.tv',
-            'twitter.com', 'x.com', 'tiktok.com', 'instagram.com'
-        ])
-        if not is_native:
-            prefetcher = StreamPrefetcher(urls, max_workers=max_workers)
-            prefetcher.start()
+    if len(urls) > 1 and is_sniffer_available() and not is_native_batch:
+        prefetcher = StreamPrefetcher(urls, max_workers=effective_workers, buffer_size=2)
+        prefetcher.start()
 
     try:
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        with ThreadPoolExecutor(max_workers=effective_workers) as executor:
 
             future_to_url = {}
             for i, item in enumerate(urls):
                 if i > 0 and len(urls) > 1:
-                    time.sleep(0.5)
+                    time.sleep(1.5 if (len(urls) > 3 and not is_native_batch) else 0.5)
                 if isinstance(item, tuple):
                     u, subfolder = item[0], item[1]
                     clean_sub = sanitize_folder_name(subfolder) if subfolder else None
@@ -3264,10 +3279,149 @@ def estimate_media_size(
 # Backward compatibility alias
 download_youtube_content = download_content
 
+DEFAULT_REPO_URL = "https://github.com/Abhishek-Gali/UVDownloader"
+
+
+def self_update(repo_url: str = DEFAULT_REPO_URL) -> bool:
+    """
+    Update Universal Video Downloader in-place from GitHub without deleting/re-cloning.
+    Uses `git pull` when inside a Git repository, or downloads the latest ZIP archive
+    from GitHub as a fallback while preserving downloads/, venv/, and cookie files.
+    """
+    import shutil
+    import subprocess
+    import tempfile
+    import zipfile
+    import urllib.request
+
+    app_dir = os.path.dirname(os.path.abspath(__file__))
+    print("🔄 Checking for updates from GitHub...")
+    print(f"   Repository: {repo_url}")
+
+    git_dir = os.path.join(app_dir, ".git")
+    git_bin = shutil.which("git")
+
+    if os.path.isdir(git_dir) and git_bin:
+        try:
+            fetch_res = subprocess.run(
+                [git_bin, "fetch", "origin", "main"],
+                cwd=app_dir,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if fetch_res.returncode != 0:
+                print(f"⚠️  Could not fetch from origin: {fetch_res.stderr.strip()}")
+                return False
+
+            count_res = subprocess.run(
+                [git_bin, "rev-list", "HEAD..origin/main", "--count"],
+                cwd=app_dir,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            behind_count = int((count_res.stdout or "0").strip() or "0")
+            if behind_count == 0:
+                print("✅ Already on the latest version!")
+                return True
+
+            print(f"📥 Found {behind_count} new commit(s). Pulling latest changes...")
+            pull_res = subprocess.run(
+                [git_bin, "pull", "--ff-only", "origin", "main"],
+                cwd=app_dir,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            if pull_res.returncode != 0:
+                print("ℹ️  Local changes detected; stashing and rebasing onto origin/main...")
+                pull_res = subprocess.run(
+                    [git_bin, "pull", "--rebase", "--autostash", "origin", "main"],
+                    cwd=app_dir,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+            if pull_res.returncode != 0:
+                print(f"❌ Update failed: {pull_res.stderr.strip() or pull_res.stdout.strip()}")
+                return False
+
+            req_path = os.path.join(app_dir, "requirements.txt")
+            if os.path.isfile(req_path):
+                print("📦 Updating Python dependencies...")
+                subprocess.run(
+                    [sys.executable, "-m", "pip", "install", "-r", req_path, "--upgrade", "--quiet"],
+                    cwd=app_dir,
+                    timeout=120,
+                )
+            print("✅ Successfully updated to the latest version!")
+            return True
+        except Exception as exc:
+            print(f"❌ Git update failed: {exc}")
+            return False
+
+    # Fallback: download latest main branch ZIP archive from GitHub
+    zip_url = f"{repo_url.rstrip('/')}/archive/refs/heads/main.zip"
+    preserve_dirs = {"downloads", "test_downloads", "venv", ".venv", "__pycache__", ".git"}
+    tmp_dir = tempfile.mkdtemp(prefix="uvd_update_")
+    zip_path = os.path.join(tmp_dir, "main.zip")
+    try:
+        print(f"📥 Downloading latest archive from {zip_url}...")
+        req = urllib.request.Request(zip_url, headers={"User-Agent": "UVDownloader-Updater"})
+        with urllib.request.urlopen(req, timeout=45) as resp, open(zip_path, "wb") as out_f:
+            shutil.copyfileobj(resp, out_f)
+
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            zf.extractall(tmp_dir)
+
+        extracted_roots = [
+            os.path.join(tmp_dir, d)
+            for d in os.listdir(tmp_dir)
+            if os.path.isdir(os.path.join(tmp_dir, d))
+        ]
+        if not extracted_roots:
+            print("❌ Downloaded archive was empty.")
+            return False
+
+        src_root = extracted_roots[0]
+        for root, dirs, files in os.walk(src_root):
+            rel = os.path.relpath(root, src_root)
+            top_part = rel.split(os.sep)[0] if rel != "." else ""
+            if top_part in preserve_dirs:
+                dirs[:] = []
+                continue
+            dest_dir = app_dir if rel == "." else os.path.join(app_dir, rel)
+            os.makedirs(dest_dir, exist_ok=True)
+            for fname in files:
+                if "cookies" in fname.lower() and fname.lower().endswith(".txt"):
+                    continue
+                shutil.copy2(os.path.join(root, fname), os.path.join(dest_dir, fname))
+
+        req_path = os.path.join(app_dir, "requirements.txt")
+        if os.path.isfile(req_path):
+            print("📦 Updating Python dependencies...")
+            subprocess.run(
+                [sys.executable, "-m", "pip", "install", "-r", req_path, "--upgrade", "--quiet"],
+                cwd=app_dir,
+                timeout=120,
+            )
+        print("✅ Successfully updated to the latest version!")
+        return True
+    except Exception as exc:
+        print(f"❌ Archive update failed: {exc}")
+        return False
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
 
 if __name__ == "__main__":
 
-    if (
+    if len(sys.argv) > 1 and sys.argv[1].lower() in ('--update', '-u', 'update'):
+        ok = self_update()
+        sys.exit(0 if ok else 1)
+
+    elif (
         len(sys.argv) > 1 and
         sys.argv[1] == '--list-formats'
     ):
@@ -3353,9 +3507,13 @@ if __name__ == "__main__":
         ])
 
         series_folder = None
-        if len(urls) == 1 and detect_episode_pattern:
-            pattern = detect_episode_pattern(urls[0])
+        _series_detector = detect_series_from_page or detect_episode_pattern
+        if len(urls) == 1 and _series_detector:
+            pattern = _series_detector(urls[0])
             if pattern:
+                # If URL was a series landing page, point single-episode fallback to the detected episode URL
+                if pattern.original_url and pattern.original_url != urls[0]:
+                    urls = [pattern.original_url]
                 print(f"\n🔍 Detected sequential episode pattern: Episode {pattern.current_episode}")
                 print(f"   📺 Series: {pattern.series_title}")
                 print("📡 Probing series episodes & seasons on website...")
@@ -3373,7 +3531,10 @@ if __name__ == "__main__":
 
                     curr_s = multi.get_current_season()
                     sample_u = urls[0][0] if isinstance(urls[0], tuple) else urls[0]
-                    est_sample_bytes = estimate_media_size(sample_u, max_resolution=1080)
+                    try:
+                        est_sample_bytes = estimate_media_size(sample_u, max_resolution=1080)
+                    except Exception:
+                        est_sample_bytes = None
                     sz_single = f" (~{format_bytes_size(est_sample_bytes)})" if est_sample_bytes else ""
                     sz_curr = f" (~{format_bytes_size(est_sample_bytes * curr_s.episode_count)})" if est_sample_bytes else ""
                     sz_all = f" (~{format_bytes_size(est_sample_bytes * multi.total_episodes)})" if est_sample_bytes else ""
@@ -3399,7 +3560,11 @@ if __name__ == "__main__":
                         if rng:
                             urls = [(curr_s.pattern.format_url(ep), curr_s.season_title) for ep in rng]
                             series_folder = multi.main_title
-                            print(f"\n📋 Custom Season Range activated: Queued {len(urls)} episodes!")
+                            print(f"\n📋 Custom Season Range activated: Queued {len(urls)} episode(s)!")
+                        else:
+                            print(f"⚠️  Invalid range entered. Defaulting to single Episode {pattern.current_episode}.")
+                            series_folder = multi.main_title
+                            urls = [(urls[0], curr_s.season_title)]
                     else:
                         series_folder = multi.main_title
                         urls = [(urls[0], curr_s.season_title)]
@@ -3421,7 +3586,10 @@ if __name__ == "__main__":
                         print(f"ℹ️  Episode {pattern.current_episode} identified")
 
                     sample_u = urls[0][0] if isinstance(urls[0], tuple) else urls[0]
-                    est_sample_bytes = estimate_media_size(sample_u, max_resolution=1080)
+                    try:
+                        est_sample_bytes = estimate_media_size(sample_u, max_resolution=1080)
+                    except Exception:
+                        est_sample_bytes = None
                     total_eps = max_ep - min_ep + 1
                     sz_single = f" (~{format_bytes_size(est_sample_bytes)})" if est_sample_bytes else ""
                     sz_all = f" (~{format_bytes_size(est_sample_bytes * total_eps)})" if est_sample_bytes and has_range else ""
@@ -3451,12 +3619,15 @@ if __name__ == "__main__":
                     else:
                         print(f"ℹ️  Unrecognized option '{ep_choice}'. Defaulting to single Episode {pattern.current_episode}.")
 
-                    if selected_episodes and len(selected_episodes) > 1:
+                    if selected_episodes:
                         curr_s_name = f"Season {pattern.season_number}" if pattern.season_number else ""
                         urls = [(pattern.format_url(ep), curr_s_name) for ep in selected_episodes]
                         series_folder = pattern.main_series_title or pattern.series_title
-                        print(f"\n📋 Playlist mode activated: Queued {len(urls)} episodes from '{pattern.series_title}'!")
-                        print(f"   Range: Episode {min(selected_episodes)} to Episode {max(selected_episodes)}")
+                        if len(selected_episodes) > 1:
+                            print(f"\n📋 Playlist mode activated: Queued {len(urls)} episodes from '{pattern.series_title}'!")
+                            print(f"   Range: Episode {min(selected_episodes)} to Episode {max(selected_episodes)}")
+                        else:
+                            print(f"\n🎬 Selected: Episode {selected_episodes[0]} from '{pattern.series_title}'")
 
         referer_input = None
         if custom_headers and 'Referer' in custom_headers:

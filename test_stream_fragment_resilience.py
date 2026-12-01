@@ -152,6 +152,76 @@ class TestStreamFragmentResilienceAndTracking(unittest.TestCase):
         self.assertTrue(download._is_stream_manifest_url("https://cdn.example.com/hls3/abc/master.txt"))
         self.assertFalse(download._is_stream_manifest_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ"))
 
+    def test_detect_series_from_page_finds_episode_on_landing_page(self):
+        from series_detector import detect_series_from_page
+
+        landing_url = "https://anime.example.com/watch/my-show"
+        fake_html = '''
+        <html><body>
+            <a href="/watch/other-show-episode-5">Other</a>
+            <a href="/watch/my-show-episode-2">Ep 2</a>
+            <a href="/watch/my-show-episode-1">Ep 1</a>
+        </body></html>
+        '''
+        with patch("series_detector.fetch_page_html", return_value=fake_html):
+            pattern = detect_series_from_page(landing_url)
+
+        self.assertIsNotNone(pattern)
+        self.assertEqual(pattern.current_episode, 1)
+        self.assertIn("my-show-episode-1", pattern.original_url)
+
+    def test_self_update_already_up_to_date(self):
+        with patch("shutil.which", return_value="git"), \
+             patch("os.path.isdir", return_value=True), \
+             patch("subprocess.run") as mock_run:
+            mock_run.side_effect = [
+                MagicMock(returncode=0, stdout="", stderr=""),
+                MagicMock(returncode=0, stdout="0\n", stderr=""),
+            ]
+            self.assertTrue(download.self_update())
+            self.assertEqual(mock_run.call_count, 2)
+
+    def test_stream_prefetcher_enforces_buffer_size(self):
+        import threading
+        urls = [f"https://anime.example.com/ep-{i}" for i in range(1, 8)]
+        prefetcher = download.StreamPrefetcher(urls, max_workers=1, buffer_size=2)
+
+        with download._STREAM_CACHE_LOCK:
+            download._STREAM_CACHE.clear()
+
+        sniff_calls = []
+
+        def fake_sniff(u, timeout=35):
+            sniff_calls.append(u)
+            if len(sniff_calls) >= 2:
+                # Signal stop once buffer_size (2) is reached
+                threading.Timer(0.1, prefetcher.stop).start()
+            return {"stream_url": f"https://cdn.example.com/{u.rsplit('/', 1)[-1]}.m3u8"}
+
+        with patch("download.is_sniffer_available", return_value=True), \
+             patch("download.sniff_stream", side_effect=fake_sniff), \
+             patch("download.time.sleep", return_value=None):
+            prefetcher._run()
+
+        self.assertEqual(len(sniff_calls), 2)
+        with download._STREAM_CACHE_LOCK:
+            self.assertEqual(len(download._STREAM_CACHE), 2)
+            download._STREAM_CACHE.clear()
+
+    def test_check_episode_exists_retries_on_rate_limit(self):
+        import series_detector
+        resp_429 = MagicMock(status_code=429, text="Rate limited", url="https://anime.example.com/ep-2")
+        resp_200 = MagicMock(status_code=200, text="<html><body>Episode 2</body></html>", url="https://anime.example.com/ep-2")
+
+        with patch("curl_cffi.requests.get", side_effect=[resp_429, resp_200]) as mock_get, \
+             patch("series_detector.resolve_doh_ip", return_value=None), \
+             patch("series_detector.is_soft_404_or_home", return_value=False), \
+             patch("time.sleep", return_value=None):
+            exists = series_detector.check_episode_exists("https://anime.example.com/ep-2")
+
+        self.assertTrue(exists)
+        self.assertEqual(mock_get.call_count, 2)
+
 
 if __name__ == '__main__':
     unittest.main()
