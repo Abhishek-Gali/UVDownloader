@@ -328,12 +328,25 @@ def run_download_job(
                 "message": f"Unexpected error: {str(exc)}"
             }
 
+    first_u = urls[0][0] if (urls and isinstance(urls[0], tuple)) else (urls[0] if urls else "")
+    first_domain = (urlparse(first_u).netloc or "").split(":")[0].lower()
+    is_native_batch = any(d in first_domain for d in (
+        "youtube.com", "youtu.be", "vimeo.com", "twitch.tv",
+        "twitter.com", "x.com", "tiktok.com", "instagram.com", "soundcloud.com"
+    ))
+    effective_workers = min(max_workers, 2) if (len(urls) > 3 and not is_native_batch) else max_workers
+    if effective_workers != max_workers:
+        append_system_log(f"Long series ({len(urls)} items) on streaming host: pacing to {effective_workers} workers.")
+
     try:
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            future_to_url = {
-                executor.submit(_worker, i, u): (u[0] if isinstance(u, tuple) else u)
-                for i, u in enumerate(urls)
-            }
+        import time
+        with ThreadPoolExecutor(max_workers=effective_workers) as executor:
+            future_to_url = {}
+            for i, u in enumerate(urls):
+                if i > 0 and len(urls) > 1:
+                    time.sleep(1.5 if (len(urls) > 3 and not is_native_batch) else 0.35)
+                fut = executor.submit(_worker, i, u)
+                future_to_url[fut] = (u[0] if isinstance(u, tuple) else u)
             for future in as_completed(future_to_url):
                 res = future.result()
                 results.append(res)
