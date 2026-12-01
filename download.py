@@ -1226,6 +1226,52 @@ def get_resolution_label(height: int, width: Optional[int] = None) -> Tuple[str,
         return f"{height}p", f"{height}p", f"{height}p", height
 
 
+def _parse_hls_manifest_qualities(
+    manifest_text: str,
+    duration: Optional[float] = None,
+) -> List[Dict[str, Any]]:
+    """Parse master HLS #EXT-X-STREAM-INF lines directly into quality dictionaries."""
+    if not manifest_text or "#EXT-X-STREAM-INF" not in manifest_text:
+        return []
+    height_map: Dict[int, List[Dict[str, Any]]] = {}
+    for line in manifest_text.splitlines():
+        line = line.strip()
+        if not line.upper().startswith("#EXT-X-STREAM-INF:"):
+            continue
+        m_res = re.search(r'RESOLUTION=(\d+)x(\d+)', line, re.I)
+        if not m_res:
+            continue
+        w = int(m_res.group(1))
+        h = int(m_res.group(2))
+        if h < 144:
+            continue
+        m_bw = re.search(r'BANDWIDTH=(\d+)', line, re.I)
+        m_fps = re.search(r'FRAME-RATE=([\d.]+)', line, re.I)
+        bw = int(m_bw.group(1)) if m_bw else 0
+        fps = float(m_fps.group(1)) if m_fps else 0.0
+        height_map.setdefault(h, []).append({"width": w, "bw": bw, "fps": fps})
+
+    results: List[Dict[str, Any]] = []
+    for h in sorted(height_map.keys(), reverse=True):
+        entries = height_map[h]
+        max_w = max((e["width"] for e in entries), default=0)
+        max_bw = max((e["bw"] for e in entries), default=0)
+        max_fps = max((e["fps"] for e in entries), default=0.0)
+        tot_size = int((max_bw / 8.0) * duration) if (max_bw and duration) else 0
+        label, category, short_tag, target_max_res = get_resolution_label(h, max_w)
+        results.append({
+            'height': h,
+            'width': max_w if max_w > 0 else None,
+            'label': label,
+            'category': category,
+            'short_tag': short_tag,
+            'target_max_res': target_max_res,
+            'fps': max_fps if max_fps > 0 else None,
+            'filesize': tot_size if tot_size > 0 else None,
+        })
+    return results
+
+
 def probe_available_video_qualities(
     url: str,
     cookie_file: Optional[str] = None,
@@ -1262,19 +1308,97 @@ def probe_available_video_qualities(
     )
 
     sniffed = None
+    sniff_attempted = False
+    direct_manifest_qualities: List[Dict[str, Any]] = []
+
+    def _inspect_sniffed_qualities(sniff_res: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        nonlocal direct_manifest_qualities
+        stream_u = sniff_res.get('stream_url')
+        if not stream_u:
+            return None
+        if sniff_res.get('manifest_text'):
+            direct_manifest_qualities = _parse_hls_manifest_qualities(sniff_res['manifest_text'])
+        sniff_cookie_file = None
+        if not cookie_file and sniff_res.get('cookies'):
+            sniff_cookie_file = _export_sniffer_cookies_to_file(sniff_res['cookies'])
+        eff_cookie_file = cookie_file or sniff_cookie_file
+        from stream_sniffer import get_token_ip_version
+        ip_ver = sniff_res.get('ip_version') or get_token_ip_version(stream_u)
+        stream_source_address = '0.0.0.0' if ip_ver == 4 else ('::' if ip_ver == 6 else None)
+
+        base_opts = {
+            'quiet': True,
+            'skip_download': True,
+            'no_warnings': True,
+            'extract_flat': False,
+            'socket_timeout': timeout,
+            'logger': _QuietLogger(),
+            'hls_prefer_native': True,
+        }
+        if stream_source_address:
+            base_opts['source_address'] = stream_source_address
+        ydl_opts_stream = _build_sniffed_ydl_opts(
+            sniff_res,
+            base_opts,
+            custom_headers=custom_headers,
+            cookie_file=eff_cookie_file,
+        )
+        try:
+            with YoutubeDL(ydl_opts_stream) as ydl_s:
+                _attach_stream_query_forwarder(ydl_s, stream_u)
+                extracted = ydl_s.extract_info(stream_u, download=False)
+                if extracted:
+                    with _META_CACHE_LOCK:
+                        _full_info_cache[clean_url] = extracted
+                    return extracted
+        except Exception as se:
+            # Fallback: fetch master manifest via curl_cffi with referer/origin if yt-dlp hit 403/timeout
+            if not direct_manifest_qualities:
+                try:
+                    from curl_cffi import requests as c_requests
+                    ref_u = sniff_res.get('referer')
+                    fb_hdrs: Dict[str, str] = {}
+                    if ref_u:
+                        fb_hdrs['Referer'] = ref_u
+                        pr = urlparse(ref_u)
+                        if pr.netloc:
+                            fb_hdrs['Origin'] = f"{pr.scheme or 'https'}://{pr.netloc}"
+                    rm = c_requests.get(stream_u, headers=fb_hdrs, impersonate='chrome', timeout=min(8.0, float(timeout)), allow_redirects=True)
+                    if rm.status_code == 200 and '#EXT-X-STREAM-INF' in (rm.text or ''):
+                        direct_manifest_qualities = _parse_hls_manifest_qualities(rm.text)
+                except Exception:
+                    pass
+            if not direct_manifest_qualities:
+                safe_print(f"⚠️ Stream quality probe failed: {se}")
+        finally:
+            if sniff_cookie_file and os.path.exists(sniff_cookie_file):
+                try:
+                    os.remove(sniff_cookie_file)
+                except OSError:
+                    pass
+        return None
+
     if not info and is_streaming_portal and is_sniffer_available():
         with _STREAM_CACHE_LOCK:
             if clean_url in _STREAM_CACHE:
                 sniffed = _STREAM_CACHE[clean_url]
 
         if not sniffed:
+            sniff_attempted = True
             safe_print(
                 f"\n🤖 Streaming portal detected ('{domain}').\n"
-                f"   Launching browser to intercept stream qualities (.m3u8/.mpd)..."
+                f"   Intercepting stream qualities (.m3u8/.mpd)..."
             )
             try:
                 from stream_sniffer import sniff_stream
-                sniffed = sniff_stream(clean_url, timeout=35.0)
+                sniff_kwargs: Dict[str, Any] = {"timeout": 35.0}
+                if cookie_file:
+                    sniff_kwargs["cookie_file"] = cookie_file
+                if referer:
+                    sniff_kwargs["referer"] = referer
+                if custom_headers:
+                    sniff_kwargs["custom_headers"] = custom_headers
+                sniffed = sniff_stream(clean_url, **sniff_kwargs)
                 if sniffed and sniffed.get('stream_url'):
                     with _STREAM_CACHE_LOCK:
                         _STREAM_CACHE[clean_url] = sniffed
@@ -1284,56 +1408,11 @@ def probe_available_video_qualities(
                 safe_print(f"⚠️ Stream sniffing failed: {se}")
 
     if not info and sniffed and sniffed.get('stream_url'):
-        stream_u = sniffed['stream_url']
-        sniff_cookie_file = None
-        if not cookie_file and sniffed.get('cookies'):
-            sniff_cookie_file = _export_sniffer_cookies_to_file(sniffed['cookies'])
-        eff_cookie_file = cookie_file or sniff_cookie_file
-        sniff_headers = _merge_headers_ci(
-            sniffed.get('headers'),
-            custom_headers,
-            drop_cookie_header=bool(eff_cookie_file),
-        )
-        from stream_sniffer import get_token_ip_version
-        ip_ver = sniffed.get('ip_version') or get_token_ip_version(stream_u)
-        stream_source_address = '0.0.0.0' if ip_ver == 4 else ('::' if ip_ver == 6 else None)
+        info = _inspect_sniffed_qualities(sniffed)
+        if not info and direct_manifest_qualities:
+            return direct_manifest_qualities
 
-        ydl_opts_stream = {
-            'quiet': True,
-            'skip_download': True,
-            'no_warnings': True,
-            'extract_flat': False,
-            'socket_timeout': timeout,
-            'logger': _QuietLogger(),
-            'hls_prefer_native': True,
-        }
-        ydl_opts_stream.update(_get_impersonate_opts())
-        if eff_cookie_file:
-            ydl_opts_stream['cookiefile'] = eff_cookie_file
-        if sniff_headers:
-            ydl_opts_stream['http_headers'] = sniff_headers
-        if sniffed.get('referer'):
-            ydl_opts_stream['referer'] = sniffed['referer']
-        if stream_source_address:
-            ydl_opts_stream['source_address'] = stream_source_address
-
-        try:
-            with YoutubeDL(ydl_opts_stream) as ydl_s:
-                _attach_stream_query_forwarder(ydl_s, stream_u)
-                info = ydl_s.extract_info(stream_u, download=False)
-                if info:
-                    with _META_CACHE_LOCK:
-                        _full_info_cache[clean_url] = info
-        except Exception:
-            info = None
-        finally:
-            if sniff_cookie_file and os.path.exists(sniff_cookie_file):
-                try:
-                    os.remove(sniff_cookie_file)
-                except OSError:
-                    pass
-
-    if not info:
+    if not info and not direct_manifest_qualities:
         try:
             ydl_opts = {
                 'quiet': True,
@@ -1361,68 +1440,40 @@ def probe_available_video_qualities(
                         _full_info_cache[clean_url] = info
         except Exception as error:
             err_msg = str(error)
-            # Sniff fallback for newly encountered streaming sites where extractor failed
-            if any(k in err_msg.lower() for k in ("unsupported url", "extractor", "unable to extract", "403", "cloudflare")) and is_sniffer_available():
+            # Sniff fallback for newly encountered streaming sites where extractor failed (avoid duplicate sniff)
+            if not sniff_attempted and any(k in err_msg.lower() for k in ("unsupported url", "extractor", "unable to extract", "403", "cloudflare")) and is_sniffer_available():
                 safe_print(
                     f"\n🤖 Streaming portal detected ('{domain}').\n"
-                    f"   Launching browser to intercept video stream (.m3u8/.mpd)..."
+                    f"   Intercepting video stream (.m3u8/.mpd)..."
                 )
-                sniff_cookie_file = None
                 try:
-                    from stream_sniffer import sniff_stream, get_token_ip_version
-                    sniffed = sniff_stream(clean_url, timeout=35.0)
-                    if sniffed and sniffed.get('stream_url'):
-                        with _STREAM_CACHE_LOCK:
-                            _STREAM_CACHE[clean_url] = sniffed
-                        if domain:
-                            with _META_CACHE_LOCK:
-                                _known_sniff_domains.add(domain)
-                        stream_u = sniffed['stream_url']
-                        if not cookie_file and sniffed.get('cookies'):
-                            sniff_cookie_file = _export_sniffer_cookies_to_file(sniffed['cookies'])
-                        eff_cookie_file = cookie_file or sniff_cookie_file
-                        sniff_headers = _merge_headers_ci(
-                            sniffed.get('headers'),
-                            custom_headers,
-                            drop_cookie_header=bool(eff_cookie_file),
-                        )
-                        ip_ver = sniffed.get('ip_version') or get_token_ip_version(stream_u)
-                        stream_source_address = '0.0.0.0' if ip_ver == 4 else ('::' if ip_ver == 6 else None)
-                        ydl_opts_stream = {
-                            'quiet': True,
-                            'skip_download': True,
-                            'no_warnings': True,
-                            'socket_timeout': timeout,
-                            'logger': _QuietLogger(),
-                            'hls_prefer_native': True,
-                        }
-                        ydl_opts_stream.update(_get_impersonate_opts())
-                        if eff_cookie_file:
-                            ydl_opts_stream['cookiefile'] = eff_cookie_file
-                        if sniff_headers:
-                            ydl_opts_stream['http_headers'] = sniff_headers
-                        if sniffed.get('referer'):
-                            ydl_opts_stream['referer'] = sniffed['referer']
-                        if stream_source_address:
-                            ydl_opts_stream['source_address'] = stream_source_address
-
-                        with YoutubeDL(ydl_opts_stream) as ydl_s:
-                            _attach_stream_query_forwarder(ydl_s, stream_u)
-                            info = ydl_s.extract_info(stream_u, download=False)
-                            if info:
+                    from stream_sniffer import sniff_stream
+                    with _STREAM_CACHE_LOCK:
+                        sniffed = _STREAM_CACHE.get(clean_url)
+                    if not sniffed:
+                        sniff_kwargs = {"timeout": 35.0}
+                        if cookie_file:
+                            sniff_kwargs["cookie_file"] = cookie_file
+                        if referer:
+                            sniff_kwargs["referer"] = referer
+                        if custom_headers:
+                            sniff_kwargs["custom_headers"] = custom_headers
+                        sniffed = sniff_stream(clean_url, **sniff_kwargs)
+                        if sniffed and sniffed.get('stream_url'):
+                            with _STREAM_CACHE_LOCK:
+                                _STREAM_CACHE[clean_url] = sniffed
+                            if domain:
                                 with _META_CACHE_LOCK:
-                                    _full_info_cache[clean_url] = info
+                                    _known_sniff_domains.add(domain)
+                    if sniffed and sniffed.get('stream_url'):
+                        info = _inspect_sniffed_qualities(sniffed)
+                        if not info and direct_manifest_qualities:
+                            return direct_manifest_qualities
                 except Exception as se:
                     safe_print(f"⚠️ Stream sniffing failed: {se}")
-                finally:
-                    if sniff_cookie_file and os.path.exists(sniff_cookie_file):
-                        try:
-                            os.remove(sniff_cookie_file)
-                        except OSError:
-                            pass
 
     if not info:
-        return []
+        return direct_manifest_qualities
 
     if info.get('_type') in ('playlist', 'multi_video'):
         entries = list(info.get('entries') or [])
@@ -1622,7 +1673,12 @@ def _merge_headers_ci(
             kl = k.lower()
             if kl in hop_by_hop or kl in seen_lower or not v:
                 continue
-            merged[k] = v
+            val = v
+            if kl == 'user-agent' and 'HeadlessChrome/' in val:
+                val = val.replace('HeadlessChrome/', 'Chrome/')
+            elif kl == 'sec-ch-ua' and 'HeadlessChrome' in val:
+                val = val.replace('HeadlessChrome', 'Google Chrome')
+            merged[k] = val
             seen_lower.add(kl)
 
     return merged

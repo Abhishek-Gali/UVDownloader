@@ -471,6 +471,86 @@ class TestStreamFragmentResilienceAndTracking(unittest.TestCase):
             with server.tasks_lock:
                 server.tasks_store.pop(tid, None)
 
+    def test_classify_stream_url_rejects_telemetry_gif_with_embedded_m3u8(self):
+        from stream_sniffer import _classify_stream_url
+        self.assertIsNone(
+            _classify_stream_url(
+                "https://prd.jwpltx.com/v1/jwplayer6/ping.gif?mu=https://fetch.nexabloom.top/master.m3u8?token=abc"
+            )
+        )
+        self.assertIsNone(
+            _classify_stream_url(
+                "https://metrics.example.org/beacon.gif?u=https://cdn.example.com/master.m3u8"
+            )
+        )
+
+    def test_otakuthemes_servers_and_manifest_qualities_no_duplicate_sniff(self):
+        import base64
+        import json
+        import stream_sniffer
+        from yt_dlp.utils import DownloadError
+
+        h_zoko = base64.b64encode(b"https://zokoanime.video/stream/mal/1/2/sub").decode()
+        h_mega = base64.b64encode(b"https://megaplay.buzz/stream/mal/1/2/sub").decode()
+        h_dub = base64.b64encode(b"https://zokoanime.video/stream/mal/1/2/dub").decode()
+        api_html = (
+            f'<div class="item server-item" data-type="dub" data-server-name="Fast Player" data-hash="{h_dub}"></div>'
+            f'<div class="item server-item" data-type="sub" data-server-name="HD-1" data-hash="{h_mega}"></div>'
+            f'<div class="item server-item" data-type="sub" data-server-name="Fast Player" data-hash="{h_zoko}"></div>'
+        )
+        page_html = '{"rest_url":"https:\\/\\/aniwatchtv.ro\\/wp-json\\/v1\\/otakuthemes\\/","post_id":"32343"}'
+        servers = stream_sniffer._resolve_otakuthemes_servers(
+            page_html,
+            "https://aniwatchtv.ro/demo-ep-2/",
+            lambda u, r: (json.dumps({"html": api_html}), u, {}),
+        )
+        self.assertEqual(len(servers), 3)
+        self.assertEqual(servers[0][0], "https://zokoanime.video/stream/mal/1/2/sub")
+        self.assertEqual(servers[1][0], "https://megaplay.buzz/stream/mal/1/2/sub")
+        self.assertEqual(servers[2][0], "https://zokoanime.video/stream/mal/1/2/dub")
+
+        manifest = (
+            "#EXTM3U\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=2600000,RESOLUTION=1920x1080\n1080.m3u8\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=1280x720\n720.m3u8\n"
+        )
+        quals = download._parse_hls_manifest_qualities(manifest)
+        self.assertEqual([q["height"] for q in quals], [1080, 720])
+
+        class _ErrYdl:
+            def __init__(self, opts):
+                pass
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def add_post_processor(self, *args, **kwargs):
+                pass
+            def extract_info(self, url, download=True):
+                raise DownloadError("HTTP Error 403: Forbidden")
+
+        test_url = "https://aniwatchtv.ro/unique-no-dup-sniff-ep-99/"
+        download._full_info_cache.pop(test_url, None)
+        with download._STREAM_CACHE_LOCK:
+            download._STREAM_CACHE.pop(test_url, None)
+
+        with patch(
+            "stream_sniffer.sniff_stream",
+            return_value={
+                "stream_url": "https://cdn.example.com/master.m3u8",
+                "referer": "https://zokoanime.video/",
+                "headers": {"referer": "https://zokoanime.video/"},
+                "manifest_text": manifest,
+            },
+        ) as mock_sniff, patch("download.YoutubeDL", side_effect=_ErrYdl):
+            fallback_quals = download.probe_available_video_qualities(test_url)
+
+        self.assertEqual(mock_sniff.call_count, 1)
+        self.assertEqual([q["height"] for q in fallback_quals], [1080, 720])
+        download._full_info_cache.pop(test_url, None)
+        with download._STREAM_CACHE_LOCK:
+            download._STREAM_CACHE.pop(test_url, None)
+
 
 if __name__ == '__main__':
     unittest.main()

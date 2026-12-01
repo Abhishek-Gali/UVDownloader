@@ -99,11 +99,15 @@ _MULTI_SPACE_RE = re.compile(r'\s+')
 _AD_BLOCKLIST = (
     "google-analytics", "doubleclick", "adservice", "popads",
     "clarity.ms", "adnxs", "taboola", "outbrain", "scorecardresearch",
-    "/ads/", "/ad/"
+    "jwpltx.com", "/ads/", "/ad/"
 )
 
 _DIRECT_VIDEO_EXTS = (".mp4", ".webm", ".m4v")
-_SEGMENT_EXTS = (".ts", ".m4s", ".aac", ".key", ".vtt", ".srt", ".css", ".js", ".png", ".jpg", ".jpeg", ".webp", ".svg", ".woff", ".woff2")
+_SEGMENT_EXTS = (
+    ".ts", ".m4s", ".aac", ".key", ".vtt", ".srt", ".css", ".js",
+    ".png", ".jpg", ".jpeg", ".webp", ".svg", ".gif", ".ico", ".bmp",
+    ".woff", ".woff2"
+)
 _STREAM_URL_RE = re.compile(r'https?://[^\s\'"<>\\]+?(?:\.m3u8|\.mpd|master\.txt)(?:[?#][^\s\'"<>\\]*)?', re.I)
 
 
@@ -473,6 +477,85 @@ def _resolve_netout_stream(page_url: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+def _sanitize_captured_headers(raw_headers: Optional[Dict[str, str]], referer: Optional[str] = None) -> Dict[str, str]:
+    """Clean Playwright request headers so downstream HTTP clients do not leak HeadlessChrome tokens."""
+    cleaned: Dict[str, str] = {}
+    for k, v in (raw_headers or {}).items():
+        if not k or v is None:
+            continue
+        kl = k.lower()
+        sv = str(v)
+        if kl == "user-agent":
+            sv = sv.replace("HeadlessChrome/", "Chrome/")
+        elif kl == "sec-ch-ua":
+            sv = sv.replace('"HeadlessChrome"', '"Google Chrome"')
+        cleaned[k] = sv
+    eff_ref = referer or cleaned.get("referer") or cleaned.get("Referer")
+    if eff_ref:
+        if not any(k.lower() == "referer" for k in cleaned):
+            cleaned["referer"] = eff_ref
+        if not any(k.lower() == "origin" for k in cleaned):
+            from urllib.parse import urlparse
+            pr = urlparse(eff_ref)
+            if pr.netloc:
+                cleaned["origin"] = f"{pr.scheme or 'https'}://{pr.netloc}"
+    return cleaned
+
+
+def _resolve_otakuthemes_servers(html_text: str, page_url: str, fetch_fn) -> List[Tuple[str, str, int]]:
+    """Extract sorted server embed URLs from OtakuThemes / HiAnime WordPress episode pages."""
+    results: List[Tuple[str, str, int]] = []
+    m_rest = re.search(r'"rest_url"\s*:\s*"([^"]+)"', html_text)
+    m_post = re.search(r'"post_id"\s*:\s*"?(\d+)"?', html_text)
+    if not (m_rest and m_post):
+        return results
+    rest_url = m_rest.group(1).replace("\\/", "/")
+    post_id = m_post.group(1)
+    from urllib.parse import urljoin, urlparse
+    ep_api = urljoin(rest_url.rstrip("/") + "/", f"episode/servers?episodeId={post_id}")
+    res = fetch_fn(ep_api, page_url)
+    if not res:
+        return results
+    raw_json = res[0]
+    try:
+        payload = json.loads(raw_json)
+        srv_html = payload.get("html") or ""
+    except Exception:
+        srv_html = raw_json
+    for m_item in re.finditer(
+        r'<div[^>]+class="[^"]*server-item[^"]*"[^>]*>',
+        srv_html,
+        re.I,
+    ):
+        tag = m_item.group(0)
+        m_hash = re.search(r'data-hash="([^"]+)"', tag, re.I)
+        if not m_hash:
+            continue
+        m_type = re.search(r'data-type="([^"]+)"', tag, re.I)
+        m_name = re.search(r'data-server-name="([^"]+)"', tag, re.I)
+        s_type = (m_type.group(1) if m_type else "sub").lower()
+        s_name = (m_name.group(1) if m_name else "").lower()
+        try:
+            pad = m_hash.group(1) + "=" * (-len(m_hash.group(1)) % 4)
+            embed_url = base64.b64decode(pad).decode("utf-8", errors="ignore").strip()
+        except Exception:
+            continue
+        if not embed_url.startswith(("http://", "https://")):
+            continue
+        # Rank sub before dub, and direct window.__P embeds (zoko/fast) before JS challenge players
+        rank = (0 if s_type == "sub" else 10)
+        if "zoko" in embed_url.lower() or "fast" in s_name:
+            rank += 0
+        elif "mega" in embed_url.lower() or "hd-" in s_name:
+            rank += 2
+        else:
+            rank += 4
+        if not any(r[0] == embed_url for r in results):
+            results.append((embed_url, s_type, rank))
+    results.sort(key=lambda x: x[2])
+    return results
+
+
 def _http_sniff_stream(
     page_url: str,
     nav_url: Optional[str] = None,
@@ -587,7 +670,13 @@ def _http_sniff_stream(
             stripped = txt.lstrip()
             if stripped.startswith("#EXTM3U") or "<MPD" in stripped[:400]:
                 prio = 1 if ("#EXT-X-STREAM-INF" in txt or "<MPD" in stripped[:400]) else 2
-                found_streams.append({"url": final_url, "priority": prio, "referer": ref, "headers": hdrs})
+                found_streams.append({
+                    "url": final_url,
+                    "priority": prio,
+                    "referer": ref,
+                    "headers": hdrs,
+                    "manifest_text": txt,
+                })
                 return None
             return txt, final_url, hdrs
         except Exception:
@@ -598,9 +687,15 @@ def _http_sniff_stream(
         if not html_text:
             return
         if not extracted_title:
+            m_og = re.search(
+                r'<meta[^>]+(?:property|name)=["\'](?:og:title|twitter:title)["\'][^>]+content=["\']([^"\']+)["\']',
+                html_text,
+                re.I,
+            )
             m_t = re.search(r"<title[^>]*>(.*?)</title>", html_text, re.I | re.S)
-            if m_t:
-                ct = clean_page_title(html_lib.unescape(m_t.group(1)))
+            raw_t = m_og.group(1) if m_og else (m_t.group(1) if m_t else "")
+            if raw_t:
+                ct = clean_page_title(html_lib.unescape(raw_t))
                 if ct and ct.lower() not in ("quick check", "just a moment", "just a moment...", "player", "attention required"):
                     extracted_title = ct
 
@@ -618,8 +713,34 @@ def _http_sniff_stream(
                 key = b"otaku-embed-v1"
                 xored = bytes(b ^ key[i % len(key)] for i, b in enumerate(raw))
                 p_data = json.loads(xored.decode("utf-8"))
-                if p_data.get("src"):
-                    found_streams.append({"url": p_data["src"], "priority": 1, "referer": page_u, "headers": frame_hdrs})
+                p_src = p_data.get("src")
+                if p_src:
+                    # Verify stream URL returns valid manifest/200 OK with embed headers before accepting
+                    manifest_txt = None
+                    try:
+                        p_m = urlparse(p_src)
+                        m_host = (p_m.netloc or "").split(":")[0].lower()
+                        m_opts = {}
+                        if series_detector is not None and m_host:
+                            mip = series_detector.resolve_doh_ip(m_host)
+                            if mip:
+                                m_opts[CurlOpt.RESOLVE] = [f"{m_host}:443:{mip}"]
+                        v_hdrs = dict(frame_hdrs)
+                        rm = c_requests.get(p_src, headers=v_hdrs, impersonate="chrome", timeout=min(6.0, timeout), allow_redirects=True, curl_options=m_opts)
+                        if rm.status_code == 200:
+                            rm_txt = rm.text or ""
+                            if rm_txt.lstrip().startswith("#EXTM3U") or "<MPD" in rm_txt[:400]:
+                                manifest_txt = rm_txt
+                    except Exception:
+                        pass
+                    if manifest_txt is not None or depth == 0:
+                        found_streams.append({
+                            "url": p_src,
+                            "priority": 1,
+                            "referer": page_u,
+                            "headers": frame_hdrs,
+                            "manifest_text": manifest_txt,
+                        })
                 for sub in p_data.get("subtitles") or []:
                     if sub.get("src"):
                         found_subs.append({
@@ -650,9 +771,18 @@ def _http_sniff_stream(
             if not any(s["url"] == t_u for s in found_subs):
                 found_subs.append({"url": t_u, "lang": "en", "label": "English", "default": True, "referer": page_u, "headers": frame_hdrs})
 
-        # 4. Follow up to 2 player iframes (depth <= 1) if no HLS/DASH manifest found yet
+        # 4. OtakuThemes / HiAnime REST server resolution (zero-browser)
+        if depth == 0 and not any(s["priority"] <= 3 for s in found_streams):
+            for embed_u, _s_type, _rank in _resolve_otakuthemes_servers(html_text, page_u, _fetch_html)[:4]:
+                res_srv = _fetch_html(embed_u, page_u)
+                if res_srv:
+                    _scan_html(res_srv[0], res_srv[1], res_srv[2], depth=depth + 1)
+                if any(s["priority"] <= 2 for s in found_streams):
+                    break
+
+        # 5. Follow up to 2 player iframes (depth <= 1) if no HLS/DASH manifest found yet
         if depth < 1 and not any(s["priority"] <= 3 for s in found_streams):
-            iframes = re.findall(r'<iframe[^>]+src=["\']([^"\']+)["\']', html_text, re.I)
+            iframes = re.findall(r'<iframe[^>]+(?:src|data-src|data-litespeed-src)=["\']([^"\']+)["\']', html_text, re.I)
             followed = 0
             for raw_if in iframes:
                 if followed >= 2:
@@ -684,6 +814,7 @@ def _http_sniff_stream(
         "cookies": captured_cookies,
         "ip_version": get_token_ip_version(chosen["url"]),
         "subtitles": found_subs,
+        "manifest_text": chosen.get("manifest_text"),
     }
 
 
@@ -910,7 +1041,7 @@ def sniff_stream(
                             })
 
                     if stream_priority is not None and not any(s["url"] == req_url for s in captured_streams):
-                        headers = dict(request.headers)
+                        headers = _sanitize_captured_headers(dict(request.headers))
                         captured_streams.append({
                             "url": req_url,
                             "priority": stream_priority,
@@ -958,15 +1089,21 @@ def sniff_stream(
                                 body = response.text()
                                 stripped = body.lstrip()
                                 if stripped.startswith("#EXTM3U") or "<MPD" in stripped[:400]:
-                                    req_headers = dict(response.request.headers)
+                                    req_headers = _sanitize_captured_headers(dict(response.request.headers))
                                     is_master = ("#EXT-X-STREAM-INF" in body) or ("<MPD" in stripped[:400])
                                     priority = 1 if is_master else 2
-                                    if not any(s["url"] == raw_url for s in captured_streams):
+                                    existing_stream = next((s for s in captured_streams if s["url"] == raw_url), None)
+                                    if existing_stream:
+                                        existing_stream.setdefault("manifest_text", body)
+                                        if req_headers:
+                                            existing_stream["headers"] = req_headers
+                                    else:
                                         captured_streams.append({
                                             "url": raw_url,
                                             "priority": priority,
                                             "referer": req_headers.get("referer"),
                                             "headers": req_headers,
+                                            "manifest_text": body,
                                         })
                             except Exception:
                                 pass
@@ -1027,6 +1164,14 @@ def sniff_stream(
                     page.wait_for_timeout(1000)
                 if not nav_ok and not captured_streams:
                     return None
+
+                # Emit genuine pointer/scroll gestures to wake LiteSpeed lazy-loaded JS & delayed embeds
+                try:
+                    page.mouse.move(240, 240)
+                    page.mouse.wheel(0, 120)
+                    page.mouse.click(240, 240)
+                except Exception:
+                    pass
 
                 if not preserve_resolved_title:
                     try:
@@ -1400,13 +1545,16 @@ def sniff_stream(
     captured_streams.sort(key=lambda s: s["priority"])
     chosen = captured_streams[0]
     stream_url = chosen["url"]
+    eff_ref = chosen.get("referer") or page_url
+    eff_hdrs = _sanitize_captured_headers(chosen.get("headers"), referer=eff_ref)
 
     return {
         "stream_url": stream_url,
         "title": page_title,
-        "referer": chosen.get("referer") or page_url,
-        "headers": chosen.get("headers") or {},
+        "referer": eff_ref,
+        "headers": eff_hdrs,
         "cookies": all_cookies,
         "ip_version": get_token_ip_version(stream_url),
         "subtitles": captured_subtitles,
+        "manifest_text": chosen.get("manifest_text"),
     }
