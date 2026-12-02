@@ -2159,6 +2159,33 @@ def has_subtitle_stream(video_path: str) -> bool:
         return False
 
 
+def _find_sidecar_subtitles(video_file: str) -> List[Dict[str, Any]]:
+    """Find any sidecar subtitle files (.vtt, .srt, .ass) next to video_file."""
+    if not video_file or not os.path.isfile(video_file):
+        return []
+    parent = os.path.dirname(video_file)
+    stem = os.path.splitext(os.path.basename(video_file))[0]
+    tracks: List[Dict[str, Any]] = []
+    try:
+        for fname in os.listdir(parent):
+            lower = fname.lower()
+            if not lower.endswith(('.vtt', '.srt', '.ass')):
+                continue
+            if not fname.startswith(stem):
+                continue
+            full_path = os.path.join(parent, fname)
+            if not os.path.isfile(full_path):
+                continue
+            # Extract language hint from suffix like stem.en.vtt or stem.en-US.srt
+            suffix = fname[len(stem):]
+            parts = [p for p in suffix.split('.') if p and p.lower() not in ('vtt', 'srt', 'ass')]
+            lang = parts[-1] if parts else 'en'
+            tracks.append({'url': full_path, 'lang': lang, 'label': lang})
+    except Exception:
+        pass
+    return tracks
+
+
 def embed_soft_subtitles(
     video_file: str,
     subtitle_tracks: List[Dict[str, Any]],
@@ -2952,7 +2979,7 @@ def download_single_video(
             if not is_generic_stream:
                 downloader_options['writeautomaticsub'] = True
             downloader_options['subtitlesformat'] = 'srt/vtt/best'
-            downloader_options['subtitleslangs'] = ['en', 'en-US', 'en-GB', 'en-orig', 'eng']
+            downloader_options['subtitleslangs'] = ['en', 'en-US', 'en-GB', 'en-orig', 'eng', 'en.*']
             postprocessors.append({
                 'key': 'FFmpegEmbedSubtitle',
                 'already_have_subtitle': False
@@ -3231,15 +3258,31 @@ def download_single_video(
                                 break
 
                     # Soft Subtitles Embedding for streams where yt-dlp did not embed subtitles
-                    if embed_subtitles and not audio_only and external_subtitles:
+                    if embed_subtitles and not audio_only:
                         try:
                             if target_file and os.path.isfile(target_file):
-                                embed_soft_subtitles(
-                                    video_file=target_file,
-                                    subtitle_tracks=external_subtitles,
-                                    custom_headers=custom_headers,
-                                    thread_id=thread_id
-                                )
+                                if external_subtitles and not has_subtitle_stream(target_file):
+                                    embed_soft_subtitles(
+                                        video_file=target_file,
+                                        subtitle_tracks=external_subtitles,
+                                        custom_headers=custom_headers,
+                                        thread_id=thread_id
+                                    )
+                                if not has_subtitle_stream(target_file):
+                                    sidecar_subs = _find_sidecar_subtitles(target_file)
+                                    if sidecar_subs:
+                                        if embed_soft_subtitles(
+                                            video_file=target_file,
+                                            subtitle_tracks=sidecar_subs,
+                                            custom_headers=custom_headers,
+                                            thread_id=thread_id
+                                        ):
+                                            for s_track in sidecar_subs:
+                                                try:
+                                                    if os.path.isfile(s_track['url']):
+                                                        os.remove(s_track['url'])
+                                                except Exception:
+                                                    pass
                         except Exception as sub_err:
                             safe_print(f"⚠️  [Thread {thread_id}] Subtitle embedding note: {sub_err}")
 

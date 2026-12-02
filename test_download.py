@@ -33,7 +33,7 @@ TEST_MAX_RESOLUTION = 720
 
 # A short clip for the audio test, so exercising the ffmpeg conversion
 # costs seconds rather than the minutes a full-length video would.
-TEST_AUDIO_URL = "https://www.youtube.com/watch?v=InDJvcWtTCw"
+TEST_AUDIO_URL = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
 
 # Default format selector (no resolution limit) - matches download.py
 FORMAT_SELECTOR = "bestvideo+bestaudio/best"
