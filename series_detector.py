@@ -7,6 +7,7 @@ episode lists for playlist-style series downloads.
 
 import os
 import re
+import sys
 import threading
 from dataclasses import dataclass
 from typing import Optional, Tuple, List

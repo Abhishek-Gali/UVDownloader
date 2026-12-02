@@ -1297,8 +1297,13 @@ def parse_curl_command(curl_cmd: str) -> Tuple[Optional[str], Dict[str, str]]:
         return None, {}
 
     clean_cmd = re.sub(r'[\\^]\r?\n', ' ', stripped)
+    # Unescape Windows DevTools "Copy as cURL (cmd)" caret-escaped tokens (^", ^&, ^(, ^), ^\^")
+    if '^"' in clean_cmd:
+        clean_cmd = clean_cmd.replace('^\\^"', '\\"')
+        clean_cmd = clean_cmd.replace('^"', '"')
+        clean_cmd = re.sub(r'\^([&()|<>%^])', r'\1', clean_cmd)
     try:
-        tokens = shlex.split(clean_cmd, posix=False)
+        tokens = shlex.split(clean_cmd, posix=True)
     except Exception:
         tokens = clean_cmd.split()
 
@@ -1308,7 +1313,7 @@ def parse_curl_command(curl_cmd: str) -> Tuple[Optional[str], Dict[str, str]]:
     while i < len(tokens):
         token = tokens[i].strip('\'"')
         if token in ('-H', '--header') and i + 1 < len(tokens):
-            header_val = tokens[i + 1].strip('\'"')
+            header_val = tokens[i + 1].strip('\'"').replace('\\"', '"')
             if ':' in header_val:
                 k, v = header_val.split(':', 1)
                 headers[k.strip()] = v.strip()
@@ -1322,7 +1327,11 @@ def parse_curl_command(curl_cmd: str) -> Tuple[Optional[str], Dict[str, str]]:
             headers['Cookie'] = tokens[i + 1].strip('\'"')
             i += 2
             continue
-        elif token.startswith(('http://', 'https://')):
+        elif token == '--url' and i + 1 < len(tokens):
+            url = tokens[i + 1].strip('\'"')
+            i += 2
+            continue
+        elif token.startswith(('http://', 'https://')) and not url:
             url = token
         i += 1
 
