@@ -2365,7 +2365,7 @@ class StreamPrefetcher:
     Background worker that pre-sniffs upcoming episode media streams (.m3u8)
     and English subtitles ahead of time, eliminating inter-episode sniffer latency (Plan B).
     """
-    def __init__(self, items: List[Any], max_workers: int = 1, buffer_size: int = 2, browser_mode: str = "auto"):
+    def __init__(self, items: List[Any], max_workers: int = 1, buffer_size: int = 2, browser_mode: str = "auto", audio_pref: str = "sub"):
         self.urls: List[str] = []
         for it in items:
             u = it[0] if isinstance(it, tuple) else it
@@ -2374,6 +2374,7 @@ class StreamPrefetcher:
         self.max_workers = max_workers
         self.buffer_size = buffer_size
         self.browser_mode = browser_mode
+        self.audio_pref = audio_pref
         self.stop_event = threading.Event()
         self.thread: Optional[threading.Thread] = None
 
@@ -2430,10 +2431,12 @@ class StreamPrefetcher:
                 break
 
             try:
+                pf_kwargs: Dict[str, Any] = {"timeout": 35}
                 if self.browser_mode != "auto":
-                    sniff_res = sniff_stream(target_url, timeout=35, browser_mode=self.browser_mode)
-                else:
-                    sniff_res = sniff_stream(target_url, timeout=35)
+                    pf_kwargs["browser_mode"] = self.browser_mode
+                if self.audio_pref and self.audio_pref != "sub":
+                    pf_kwargs["audio_pref"] = self.audio_pref
+                sniff_res = sniff_stream(target_url, **pf_kwargs)
                 if sniff_res and sniff_res.get('stream_url'):
                     with _STREAM_CACHE_LOCK:
                         _STREAM_CACHE[target_url] = sniff_res
@@ -2465,6 +2468,7 @@ def _execute_stream_sniff(
     cancel_event: Optional[threading.Event] = None,
     force_resniff: bool = False,
     browser_mode: str = "auto",
+    audio_pref: str = "sub",
 ) -> Optional[dict]:
     """Helper to sniff streaming webpage and delegate to high-speed stream downloader."""
     if not is_sniffer_available():
@@ -2509,6 +2513,8 @@ def _execute_stream_sniff(
                 sniff_kwargs["cookie_file"] = cookie_file
             if referer:
                 sniff_kwargs["referer"] = referer
+            if audio_pref and audio_pref != "sub":
+                sniff_kwargs["audio_pref"] = audio_pref
             try:
                 sniff_result = sniff_stream(url, **sniff_kwargs)
             except TypeError:
@@ -2674,6 +2680,7 @@ def download_single_video(
     _subtitle_fallback_attempted: bool = False,
     _mkv_fallback_attempted: bool = False,
     _curl_cffi_relay_attempted: bool = False,
+    audio_pref: str = "sub",
 ) -> dict:
     """
     Download a single video, playlist, or channel from YouTube or any supported site.
@@ -2747,6 +2754,7 @@ def download_single_video(
             progress_callback=progress_callback,
             cancel_event=cancel_event,
             browser_mode=browser_mode,
+            audio_pref=audio_pref,
         )
         if sniffed_res is not None:
             return sniffed_res
@@ -3495,6 +3503,7 @@ def download_single_video(
                         progress_callback=progress_callback,
                         cancel_event=cancel_event,
                         browser_mode=browser_mode,
+                        audio_pref=audio_pref,
                     )
                     if sniffed_res is not None:
                         return sniffed_res
@@ -3625,6 +3634,7 @@ def download_single_video(
                         cancel_event=cancel_event,
                         force_resniff=True,
                         browser_mode=browser_mode,
+                        audio_pref=audio_pref,
                     )
                     if resniffed is not None:
                         return resniffed
@@ -3711,6 +3721,7 @@ def download_content(
     embed_subtitles: bool = True,
     progress_callback: Optional[Any] = None,
     browser_mode: str = "auto",
+    audio_pref: str = "sub",
 ) -> None:
     """
     Download video or audio content (single videos, playlists, or channels)
@@ -3860,7 +3871,7 @@ def download_content(
 
     prefetcher = None
     if len(urls) > 1 and is_sniffer_available() and not is_native_batch:
-        prefetcher = StreamPrefetcher(urls, max_workers=effective_workers, buffer_size=2, browser_mode=browser_mode)
+        prefetcher = StreamPrefetcher(urls, max_workers=effective_workers, buffer_size=2, browser_mode=browser_mode, audio_pref=audio_pref)
         prefetcher.start()
 
     try:
@@ -3901,6 +3912,7 @@ def download_content(
                     None,  # _origin_page_url
                     False, # _resniff_attempted
                     browser_mode,
+                    audio_pref=audio_pref,
                 )
                 future_to_meta[future] = (u, tid)
 
@@ -4600,6 +4612,21 @@ if __name__ == "__main__":
         else:
             target_output = sanitize_path(target_base) if target_base else None
 
+        audio_pref = "sub"
+        sample_host_for_pref = (urlparse(urls[0][0] if isinstance(urls[0], tuple) else urls[0]).netloc or '').lower()
+        if any(k in sample_host_for_pref for k in ("aniwatch", "hianime", "zoro", "kaido", "9anime", "gogoanime", "anix", "animesuge", "animepahe")):
+            pref_choice = input(
+                "\n🎙️ Audio preference (Sub vs Dub):\n"
+                "  1. SUB (Japanese audio + English subtitles) [default]\n"
+                "  2. DUB (English dubbed audio)\n"
+                "Enter choice (1-2, default=1): "
+            ).strip().lower()
+            if pref_choice in ("2", "dub", "eng", "english"):
+                audio_pref = "dub"
+                print("🎙️ Selected: DUB (English dubbed audio)")
+            else:
+                print("🎙️ Selected: SUB (Japanese audio + English subtitles)")
+
         format_choice = input(
             "\nChoose format:\n"
             "  1. MP4 Video (default)\n"
@@ -4855,5 +4882,6 @@ if __name__ == "__main__":
             cookie_file=cookie_file,
             cookies_from_browser=cookies_from_browser,
             referer=referer_input,
-            custom_headers=custom_headers
+            custom_headers=custom_headers,
+            audio_pref=audio_pref,
         )

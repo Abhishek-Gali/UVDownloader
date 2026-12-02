@@ -502,7 +502,12 @@ def _sanitize_captured_headers(raw_headers: Optional[Dict[str, str]], referer: O
     return cleaned
 
 
-def _resolve_otakuthemes_servers(html_text: str, page_url: str, fetch_fn) -> List[Tuple[str, str, int]]:
+def _resolve_otakuthemes_servers(
+    html_text: str,
+    page_url: str,
+    fetch_fn,
+    audio_pref: str = "sub",
+) -> List[Tuple[str, str, int]]:
     """Extract sorted server embed URLs from OtakuThemes / HiAnime WordPress episode pages."""
     results: List[Tuple[str, str, int]] = []
     m_rest = re.search(r'"rest_url"\s*:\s*"([^"]+)"', html_text)
@@ -542,8 +547,12 @@ def _resolve_otakuthemes_servers(html_text: str, page_url: str, fetch_fn) -> Lis
             continue
         if not embed_url.startswith(("http://", "https://")):
             continue
-        # Rank sub before dub, and direct window.__P embeds (zoko/fast) before JS challenge players
-        rank = (0 if s_type == "sub" else 10)
+        # Rank preferred audio type (sub vs dub) first, and direct window.__P embeds before JS challenge players
+        pref = (audio_pref or "sub").lower()
+        if pref == "dub":
+            rank = (0 if s_type == "dub" else 10)
+        else:
+            rank = (0 if s_type == "sub" else 10)
         if "zoko" in embed_url.lower() or "fast" in s_name:
             rank += 0
         elif "mega" in embed_url.lower() or "hd-" in s_name:
@@ -564,6 +573,7 @@ def _http_sniff_stream(
     cookie_file: Optional[str] = None,
     timeout: float = 10.0,
     preserve_title: str = "",
+    audio_pref: str = "sub",
 ) -> Optional[Dict[str, Any]]:
     """
     Fast, zero-browser HTTP stream extractor using curl_cffi TLS impersonation + DoH.
@@ -773,7 +783,7 @@ def _http_sniff_stream(
 
         # 4. OtakuThemes / HiAnime REST server resolution (zero-browser)
         if depth == 0 and not any(s["priority"] <= 3 for s in found_streams):
-            for embed_u, _s_type, _rank in _resolve_otakuthemes_servers(html_text, page_u, _fetch_html)[:4]:
+            for embed_u, _s_type, _rank in _resolve_otakuthemes_servers(html_text, page_u, _fetch_html, audio_pref=audio_pref)[:4]:
                 res_srv = _fetch_html(embed_u, page_u)
                 if res_srv:
                     _scan_html(res_srv[0], res_srv[1], res_srv[2], depth=depth + 1)
@@ -826,6 +836,7 @@ def sniff_stream(
     custom_headers: Optional[Dict[str, str]] = None,
     cookie_file: Optional[str] = None,
     referer: Optional[str] = None,
+    audio_pref: str = "sub",
 ) -> Optional[Dict[str, Any]]:
     """
     Extract the underlying .m3u8 / .mpd media stream from any streaming webpage.
@@ -868,6 +879,7 @@ def sniff_stream(
             cookie_file=cookie_file,
             timeout=min(10.0, float(timeout)),
             preserve_title=resolved_title,
+            audio_pref=audio_pref,
         )
         if http_res and http_res.get("stream_url"):
             return http_res
@@ -1239,6 +1251,25 @@ def sniff_stream(
                             break
                         if not click_interstitials():
                             break
+
+                # If user requested DUB audio, switch from default SUB server to DUB server
+                if (audio_pref or "sub").lower() == "dub" and not page.is_closed():
+                    try:
+                        for dub_sel in [
+                            '.server-item[data-type="dub"]',
+                            '[data-type="dub"]',
+                            '.servers-dub .server-item',
+                            '.servers-dub a',
+                        ]:
+                            dub_btn = page.locator(dub_sel).first
+                            if dub_btn.is_visible(timeout=1500):
+                                captured_streams.clear()
+                                captured_subtitles.clear()
+                                dub_btn.click(force=True, timeout=1500)
+                                _safe_wait(1200)
+                                break
+                    except Exception:
+                        pass
 
                 # Neutralize transparent ad-clickjack overlays
                 try:
