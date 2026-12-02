@@ -260,6 +260,68 @@ class TestLoopAndStallPrevention(unittest.TestCase):
         self.assertIn("winget.exe", cmd[0])
         self.assertEqual(cmd[1:5], ["install", "--id", "yt-dlp.FFmpeg", "-e"])
 
+    def test_download_single_video_without_ffmpeg_no_nameerror(self):
+        """download_single_video does not crash with NameError when FFmpeg is missing."""
+        mock_ydl_inst = MagicMock()
+        mock_ydl_inst.in_download_archive.return_value = False
+        mock_ydl_inst.extract_info.return_value = {"id": "vid1", "title": "Test Video"}
+        mock_ydl_cls = MagicMock()
+        mock_ydl_cls.return_value.__enter__.return_value = mock_ydl_inst
+
+        with patch("download._find_ffmpeg_binary", return_value=None), \
+             patch("download.get_url_info", return_value=("video", {"id": "vid1", "title": "Test Video"})), \
+             patch("download.YoutubeDL", mock_ydl_cls):
+            res = download.download_single_video(
+                url="https://example.com/master.m3u8",
+                output_path="./downloads",
+                _auto_sniffed=True,
+                external_subtitles=[{"url": "https://example.com/en.vtt", "lang": "en", "label": "English"}],
+            )
+
+        self.assertTrue(res["success"])
+        ydl_opts = mock_ydl_cls.call_args[0][0]
+        self.assertNotIn("writesubtitles", ydl_opts)
+
+    def test_safe_replace_file_retries_permission_error(self):
+        """_safe_replace_file retries transient Windows PermissionError before succeeding."""
+        with patch("os.replace", side_effect=[PermissionError("WinError 5"), PermissionError("WinError 5"), None]) as mock_rep, \
+             patch("time.sleep"):
+            download._safe_replace_file("a.tmp", "a.mp4", retries=5, delay=0.01)
+        self.assertEqual(mock_rep.call_count, 3)
+
+    def test_embed_soft_subtitles_locked_file_falls_back_to_sidecar(self):
+        """If _safe_replace_file raises PermissionError, embed_soft_subtitles saves sidecar .en.srt cleanly."""
+        import os
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            vid_path = os.path.join(tmpdir, "Toradora! Episode 1.mp4")
+            sub_src = os.path.join(tmpdir, "source.vtt")
+            with open(vid_path, "wb") as vf:
+                vf.write(b"0" * 2048)
+            with open(sub_src, "w", encoding="utf-8") as sf:
+                sf.write("WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nLocked fallback\n")
+
+            def _fake_ffmpeg(cmd, **kwargs):
+                out_file = cmd[-1]
+                with open(out_file, "wb") as outf:
+                    outf.write(b"1" * 2048)
+                return MagicMock(returncode=0, stderr="")
+
+            tracks = [{"url": sub_src, "lang": "en", "label": "English", "default": True}]
+            with patch("download._find_ffmpeg_binary", return_value="C:\\ffmpeg\\bin\\ffmpeg.exe"), \
+                 patch("download._find_ffprobe_binary", return_value="C:\\ffmpeg\\bin\\ffprobe.exe"), \
+                 patch("download.has_subtitle_stream", return_value=False), \
+                 patch("download._probe_container_and_audio", return_value=("mpegts", "aac")), \
+                 patch("subprocess.run", side_effect=_fake_ffmpeg) as mock_run, \
+                 patch("download._safe_replace_file", side_effect=PermissionError("WinError 5")):
+                ok = download.embed_soft_subtitles(vid_path, tracks, thread_id=1)
+
+            self.assertTrue(ok)
+            cmd = mock_run.call_args[0][0]
+            self.assertIn("aac_adtstoasc", cmd)
+            self.assertTrue(os.path.isfile(os.path.join(tmpdir, "Toradora! Episode 1.en.srt")))
+
 
 if __name__ == "__main__":
     unittest.main()

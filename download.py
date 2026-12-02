@@ -2232,6 +2232,10 @@ def _find_media_tool(tool_name: str) -> Optional[str]:
         prog_files = os.environ.get("ProgramFiles", r"C:\Program Files")
         prog_files_x86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
         user_profile = os.environ.get("USERPROFILE", "")
+        if local_app:
+            winget_pkgs = os.path.join(local_app, "Microsoft", "WinGet", "Packages")
+            if os.path.isdir(winget_pkgs):
+                candidates.extend(glob.glob(os.path.join(winget_pkgs, "*FFmpeg*", "**", exe_name), recursive=True))
         candidates.extend([
             os.path.join(local_app, "Microsoft", "WinGet", "Links", exe_name),
             r"C:\ffmpeg\bin\\" + exe_name,
@@ -2240,10 +2244,6 @@ def _find_media_tool(tool_name: str) -> Optional[str]:
             os.path.join(user_profile, "scoop", "shims", exe_name),
             r"C:\ProgramData\chocolatey\bin\\" + exe_name,
         ])
-        if local_app:
-            winget_pkgs = os.path.join(local_app, "Microsoft", "WinGet", "Packages")
-            if os.path.isdir(winget_pkgs):
-                candidates.extend(glob.glob(os.path.join(winget_pkgs, "*FFmpeg*", "**", exe_name), recursive=True))
 
     for cand in candidates:
         if cand and os.path.isfile(cand):
@@ -2312,6 +2312,46 @@ def _vtt_to_srt(vtt_text: str) -> str:
         idx += 1
 
     return "\n\n".join(srt_cues) + ("\n" if srt_cues else "")
+
+
+def _safe_replace_file(src: str, dst: str, retries: int = 8, delay: float = 0.5) -> None:
+    """Replace dst with src, retrying on transient Windows file-lock errors (WinError 5/32)."""
+    for attempt in range(retries):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt >= retries - 1:
+                raise
+            time.sleep(min(delay * (attempt + 1), 2.5))
+
+
+def _probe_container_and_audio(video_path: str) -> Tuple[str, str]:
+    """Return (container_format_name, first_audio_codec) in lowercase via ffprobe."""
+    if not video_path or not os.path.isfile(video_path):
+        return "", ""
+    ffprobe_bin = _find_ffprobe_binary()
+    if not ffprobe_bin:
+        return "", ""
+    try:
+        cmd = [
+            ffprobe_bin, '-v', 'error',
+            '-show_entries', 'format=format_name:stream=codec_type,codec_name',
+            '-of', 'json', video_path
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False, stdin=subprocess.DEVNULL, timeout=20)
+        if res.returncode != 0 or not res.stdout:
+            return "", ""
+        info = json.loads(res.stdout)
+        fmt_name = str((info.get('format') or {}).get('format_name') or '').lower()
+        audio_codec = ""
+        for st in (info.get('streams') or []):
+            if str(st.get('codec_type') or '').lower() == 'audio':
+                audio_codec = str(st.get('codec_name') or '').lower()
+                break
+        return fmt_name, audio_codec
+    except Exception:
+        return "", ""
 
 
 def has_subtitle_stream(video_path: str) -> bool:
@@ -2563,32 +2603,106 @@ def embed_soft_subtitles(
         ext = os.path.splitext(video_file)[1].lower()
         temp_mux_file = video_file + ".sub_muxing" + ext
         sub_codec = 'mov_text' if ext in ('.mp4', '.m4v', '.mov') else 'subrip'
+        out_format = 'mp4' if ext in ('.mp4', '.m4v', '.mov') else ('matroska' if ext == '.mkv' else None)
+        fmt_name, audio_codec = _probe_container_and_audio(video_file)
+        needs_aac_bsf = bool(
+            ext in ('.mp4', '.m4v', '.mov')
+            and ('mpegts' in fmt_name)
+            and (audio_codec in ('aac', ''))
+        )
 
-        ffmpeg_cmd = [ffmpeg_bin, '-y', '-nostdin', '-i', video_file]
-        for sub_p, _ in downloaded_sub_files:
-            ffmpeg_cmd.extend(['-i', sub_p])
+        def _build_ffmpeg_mux_cmd(sub_inputs: List[Tuple[str, Dict[str, Any]]], use_aac_bsf: bool) -> List[str]:
+            cmd = [ffmpeg_bin, '-y', '-nostdin', '-i', video_file]
+            for sub_p, _ in sub_inputs:
+                cmd.extend(['-i', sub_p])
 
-        ffmpeg_cmd.extend(['-map', '0:v', '-map', '0:a?'])
-        for i in range(len(downloaded_sub_files)):
-            ffmpeg_cmd.extend(['-map', f'{i+1}:0'])
+            cmd.extend(['-map', '0:v', '-map', '0:a?'])
+            for i in range(len(sub_inputs)):
+                cmd.extend(['-map', f'{i+1}:0'])
 
-        ffmpeg_cmd.extend(['-c:v', 'copy', '-c:a', 'copy', '-c:s', sub_codec])
+            cmd.extend(['-c:v', 'copy', '-c:a', 'copy', '-c:s', sub_codec])
+            if use_aac_bsf and ext in ('.mp4', '.m4v', '.mov'):
+                cmd.extend(['-bsf:a', 'aac_adtstoasc'])
+            if ext in ('.mp4', '.m4v', '.mov'):
+                cmd.extend(['-movflags', '+faststart'])
+            cmd.extend(['-max_muxing_queue_size', '1024'])
 
-        for i, (_, tr) in enumerate(downloaded_sub_files):
-            lang_code = tr['lang']
-            label_name = tr['label']
-            is_def = tr['default'] and (i == 0)
-            ffmpeg_cmd.extend([
-                f'-metadata:s:s:{i}', f'language={lang_code}',
-                f'-metadata:s:s:{i}', f'title={label_name}',
-                f'-disposition:s:{i}', 'default' if is_def else '0'
-            ])
+            for i, (_, tr) in enumerate(sub_inputs):
+                lang_code = tr['lang']
+                label_name = tr['label']
+                is_def = tr['default'] and (i == 0)
+                cmd.extend([
+                    f'-metadata:s:s:{i}', f'language={lang_code}',
+                    f'-metadata:s:s:{i}', f'title={label_name}',
+                    f'-disposition:s:{i}', 'default' if is_def else '0'
+                ])
 
-        ffmpeg_cmd.append(temp_mux_file)
+            if out_format:
+                cmd.extend(['-f', out_format])
+            cmd.append(temp_mux_file)
+            return cmd
 
+        def _convert_inputs_to_srt(sub_inputs: List[Tuple[str, Dict[str, Any]]]) -> Optional[List[Tuple[str, Dict[str, Any]]]]:
+            converted: List[Tuple[str, Dict[str, Any]]] = []
+            changed = False
+            for idx, (sub_p, tr) in enumerate(sub_inputs):
+                try:
+                    with open(sub_p, 'r', encoding='utf-8', errors='replace') as rf:
+                        raw_txt = rf.read()
+                    if sub_p.lower().endswith('.vtt') or raw_txt.lstrip('\ufeff').startswith('WEBVTT'):
+                        srt_txt = _vtt_to_srt(raw_txt)
+                        if srt_txt.strip():
+                            srt_p = os.path.join(temp_dir, f"sub_{idx}_converted.srt")
+                            with open(srt_p, 'w', encoding='utf-8') as wf:
+                                wf.write(srt_txt)
+                            converted.append((srt_p, tr))
+                            changed = True
+                            continue
+                except Exception:
+                    pass
+                converted.append((sub_p, tr))
+            return converted if changed else None
+
+        ffmpeg_cmd = _build_ffmpeg_mux_cmd(downloaded_sub_files, needs_aac_bsf)
         res = subprocess.run(ffmpeg_cmd, capture_output=True, text=True, check=False, stdin=subprocess.DEVNULL, timeout=300)
-        if res.returncode == 0 and os.path.isfile(temp_mux_file) and os.path.getsize(temp_mux_file) > 1024:
-            os.replace(temp_mux_file, video_file)
+
+        mux_ok = (res.returncode == 0 and os.path.isfile(temp_mux_file) and os.path.getsize(temp_mux_file) > 1024)
+        if not mux_ok:
+            if os.path.exists(temp_mux_file):
+                try:
+                    os.remove(temp_mux_file)
+                except Exception:
+                    pass
+            # Retry with VTT->SRT conversion and/or AAC ADTS-to-ASC filter if needed
+            stderr_l = (res.stderr or '').lower()
+            retry_bsf = needs_aac_bsf or (ext in ('.mp4', '.m4v', '.mov') and ('aac_adtstoasc' in stderr_l or 'malformed aac' in stderr_l))
+            srt_inputs = _convert_inputs_to_srt(downloaded_sub_files)
+            if srt_inputs is not None or (retry_bsf and not needs_aac_bsf):
+                retry_cmd = _build_ffmpeg_mux_cmd(srt_inputs or downloaded_sub_files, retry_bsf)
+                res = subprocess.run(retry_cmd, capture_output=True, text=True, check=False, stdin=subprocess.DEVNULL, timeout=300)
+                mux_ok = (res.returncode == 0 and os.path.isfile(temp_mux_file) and os.path.getsize(temp_mux_file) > 1024)
+
+        if mux_ok:
+            try:
+                _safe_replace_file(temp_mux_file, video_file)
+            except (PermissionError, OSError) as replace_err:
+                if os.path.exists(temp_mux_file):
+                    try:
+                        os.remove(temp_mux_file)
+                    except Exception:
+                        pass
+                safe_print(
+                    f"⚠️  [Thread {thread_id}] Cannot update '{os.path.basename(video_file)}' "
+                    f"(file locked/in use: {replace_err}); saving external .en.srt instead."
+                )
+                return _save_sidecar_subtitle()
+            base_no_ext = os.path.splitext(video_file)[0]
+            for stale_sidecar in (f"{base_no_ext}.en.srt", f"{base_no_ext}.en.vtt"):
+                if os.path.isfile(stale_sidecar):
+                    try:
+                        os.remove(stale_sidecar)
+                    except Exception:
+                        pass
             sub_names = ", ".join(tr['label'] for _, tr in downloaded_sub_files)
             safe_print(
                 f"💬 [Thread {thread_id}] Successfully embedded English soft subtitles "
@@ -2601,6 +2715,11 @@ def embed_soft_subtitles(
                     os.remove(temp_mux_file)
                 except Exception:
                     pass
+            err_lines = [ln.strip() for ln in (res.stderr or '').splitlines() if ln.strip()]
+            err_tail = err_lines[-1][:140] if err_lines else f"exit code {res.returncode}"
+            safe_print(
+                f"⚠️  [Thread {thread_id}] Subtitle MP4 mux failed ({err_tail}); saving external .en.srt..."
+            )
             return _save_sidecar_subtitle()
 
     finally:
@@ -3162,6 +3281,7 @@ def download_single_video(
             safe_title = truncate_to_bytes(safe_title, 180)
         ext = 'mp3' if audio_only else 'mp4'
         dest_file = os.path.join(output_path, f"{safe_title}.{ext}")
+        temp_fix_file = os.path.join(output_path, f"{safe_title}.temp.{ext}")
         part_file = os.path.join(output_path, f"{safe_title}.{ext}.part")
         ytdl_file = os.path.join(output_path, f"{safe_title}.{ext}.ytdl")
         if (
@@ -3170,11 +3290,24 @@ def download_single_video(
             and not os.path.exists(part_file)
             and not os.path.exists(ytdl_file)
         ):
-            if embed_subtitles and not audio_only and external_subtitles:
+            if os.path.isfile(temp_fix_file) and os.path.getsize(temp_fix_file) > 1024 * 1024:
                 try:
-                    embed_soft_subtitles(dest_file, external_subtitles, custom_headers, thread_id)
+                    _safe_replace_file(temp_fix_file, dest_file)
                 except Exception:
                     pass
+            if embed_subtitles and not audio_only and not has_subtitle_stream(dest_file):
+                sub_sources = external_subtitles or _find_sidecar_subtitles(dest_file)
+                if sub_sources:
+                    try:
+                        if embed_soft_subtitles(dest_file, sub_sources, custom_headers, thread_id) and not external_subtitles and has_subtitle_stream(dest_file):
+                            for s_track in sub_sources:
+                                try:
+                                    if os.path.isfile(s_track['url']):
+                                        os.remove(s_track['url'])
+                                except Exception:
+                                    pass
+                    except Exception:
+                        pass
             safe_print(
                 f"⏭️  [Thread {thread_id}] "
                 f"Episode '{safe_title}.{ext}' already downloaded. Skipping."
@@ -3272,17 +3405,12 @@ def download_single_video(
     downloader_options.update(_get_impersonate_opts(cookies_from_browser))
 
     ffmpeg_bin = _find_ffmpeg_binary()
-    if not ffmpeg_bin:
-        base_no_ext = os.path.splitext(video_file)[0]
-        for existing_sidecar in (f"{base_no_ext}.en.srt", f"{base_no_ext}.en.vtt"):
-            if os.path.isfile(existing_sidecar) and os.path.getsize(existing_sidecar) > 30:
-                return True
     if ffmpeg_bin:
         downloader_options['ffmpeg_location'] = os.path.dirname(ffmpeg_bin)
 
     if not audio_only:
         downloader_options['merge_output_format'] = 'mkv' if _mkv_fallback_attempted else 'mp4'
-        if embed_subtitles:
+        if embed_subtitles and not (is_generic_stream and external_subtitles):
             downloader_options['writesubtitles'] = True
             if not is_generic_stream:
                 downloader_options['writeautomaticsub'] = True
@@ -3577,14 +3705,17 @@ def download_single_video(
                                         custom_headers=custom_headers,
                                         thread_id=thread_id
                                     )
-                                if not has_subtitle_stream(target_file):
+                                elif not external_subtitles and not has_subtitle_stream(target_file):
                                     sidecar_subs = _find_sidecar_subtitles(target_file)
                                     if sidecar_subs:
-                                        if embed_soft_subtitles(
-                                            video_file=target_file,
-                                            subtitle_tracks=sidecar_subs,
-                                            custom_headers=custom_headers,
-                                            thread_id=thread_id
+                                        if (
+                                            embed_soft_subtitles(
+                                                video_file=target_file,
+                                                subtitle_tracks=sidecar_subs,
+                                                custom_headers=custom_headers,
+                                                thread_id=thread_id
+                                            )
+                                            and has_subtitle_stream(target_file)
                                         ):
                                             for s_track in sidecar_subs:
                                                 try:
@@ -3682,6 +3813,41 @@ def download_single_video(
                     'cancelled': True,
                     'message': f"🛑 [Thread {thread_id}] Cancelled by user."
                 }
+
+            # Recover from Windows transient file-lock PermissionError (WinError 5 / 32) during FixupM3u8 rename
+            if isinstance(error, PermissionError) or any(
+                k in err_str for k in ("WinError 5", "WinError 32", "Access is denied")
+            ):
+                m_swap = re.search(r"['\"]([^'\"]+\.temp\.[^'\"]+)['\"]\s*->\s*['\"]([^'\"]+)['\"]", err_str)
+                if m_swap:
+                    temp_src, final_dst = m_swap.group(1), m_swap.group(2)
+                    if os.path.isfile(temp_src) and os.path.getsize(temp_src) > 1024 * 1024:
+                        try:
+                            _safe_replace_file(temp_src, final_dst)
+                            if embed_subtitles and not audio_only and external_subtitles and not has_subtitle_stream(final_dst):
+                                embed_soft_subtitles(
+                                    video_file=final_dst,
+                                    subtitle_tracks=external_subtitles,
+                                    custom_headers=custom_headers,
+                                    thread_id=thread_id
+                                )
+                            recovered_title = custom_title or os.path.splitext(os.path.basename(final_dst))[0]
+                            recovered_size = os.path.getsize(final_dst) if os.path.isfile(final_dst) else None
+                            return {
+                                'url': url,
+                                'success': True,
+                                'count': 1,
+                                'title': recovered_title,
+                                'filesize': recovered_size,
+                                'message': (
+                                    f"✅ [Thread {thread_id}] "
+                                    f"{'Audio' if audio_only else 'Video'} "
+                                    f"'{recovered_title}' download completed! "
+                                    f"📂 Location: {output_path}"
+                                )
+                            }
+                        except Exception:
+                            pass
 
             # Subtitle download / embedding errors (e.g. YouTube 429 on subtitles or VTT mux error)
             # must never lose the video download itself.

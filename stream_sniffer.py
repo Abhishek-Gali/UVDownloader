@@ -1341,14 +1341,28 @@ def sniff_stream(
                                         if not sub_src:
                                             continue
                                         raw_lbl = str(sub.get("label") or "").strip()
-                                        s_lang = sub.get("lang") or "en"
-                                        if raw_lbl.lower() in ("eng", "en"):
-                                            s_lang = "en"
-                                        elif raw_lbl.lower() in ("ind", "id"):
-                                            s_lang = "id"
-                                        elif raw_lbl.lower() in ("tha", "th"):
-                                            s_lang = "th"
-                                        is_def = sub.get("default", False) or (raw_lbl.lower() in ("eng", "english"))
+                                        lbl_low = raw_lbl.lower()
+                                        s_lang = str(sub.get("lang") or "").strip().lower()
+                                        if not s_lang:
+                                            if not lbl_low or lbl_low in ("eng", "en") or "english" in lbl_low:
+                                                s_lang = "en"
+                                            elif lbl_low in ("ind", "id") or "indonesia" in lbl_low:
+                                                s_lang = "id"
+                                            elif lbl_low in ("tha", "th") or "thai" in lbl_low:
+                                                s_lang = "th"
+                                            elif "portugu" in lbl_low:
+                                                s_lang = "pt"
+                                            elif "span" in lbl_low or "espa" in lbl_low:
+                                                s_lang = "es"
+                                            elif "french" in lbl_low or "fran" in lbl_low:
+                                                s_lang = "fr"
+                                            elif "arab" in lbl_low:
+                                                s_lang = "ar"
+                                            elif "german" in lbl_low or "deutsch" in lbl_low:
+                                                s_lang = "de"
+                                            else:
+                                                s_lang = lbl_low[:3]
+                                        is_def = sub.get("default", False) or (lbl_low in ("eng", "english"))
                                         sub_entry = {
                                             "url": sub_src,
                                             "lang": s_lang,
