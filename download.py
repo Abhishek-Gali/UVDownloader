@@ -1296,7 +1296,7 @@ def parse_curl_command(curl_cmd: str) -> Tuple[Optional[str], Dict[str, str]]:
     if not stripped.lower().startswith(('curl ', 'curl.exe ', 'curl\n', 'curl\r\n')):
         return None, {}
 
-    clean_cmd = re.sub(r'\\\r?\n', ' ', stripped)
+    clean_cmd = re.sub(r'[\\^]\r?\n', ' ', stripped)
     try:
         tokens = shlex.split(clean_cmd, posix=False)
     except Exception:
@@ -4355,6 +4355,19 @@ if __name__ == "__main__":
 
         user_input = input(f"{C_BOLD}{C_CYAN}❯{C_RESET} Enter video URL(s): ")
 
+        # Auto-read multi-line DevTools cURL continuations (\ or ^ at end of line)
+        if user_input.strip().lower().startswith(('curl ', 'curl.exe ')) and user_input.rstrip().endswith(('\\', '^')):
+            curl_lines = [user_input]
+            while curl_lines[-1].rstrip().endswith(('\\', '^')):
+                try:
+                    cont = input()
+                except EOFError:
+                    break
+                curl_lines.append(cont)
+                if not cont.strip():
+                    break
+            user_input = '\n'.join(curl_lines)
+
         # Multi-line mode
         if not user_input.strip():
 
@@ -4384,15 +4397,30 @@ if __name__ == "__main__":
             print("❌ No URLs entered. Exiting...")
             sys.exit(1)
 
+        def _get_header_ci(hdrs: Optional[Dict[str, str]], name: str) -> Optional[str]:
+            if not hdrs:
+                return None
+            nl = name.lower()
+            for k, v in hdrs.items():
+                if k.lower() == nl:
+                    return v
+            return None
+
         curl_url, curl_headers = parse_curl_command(user_input)
         if curl_url:
             urls = [curl_url]
             custom_headers = curl_headers
+            try:
+                from series_detector import seed_session_from_headers
+                seed_session_from_headers(curl_url, curl_headers)
+            except Exception:
+                pass
             print(f"\n🌐 Detected cURL command from browser DevTools!")
             print(f"   Target URL: {curl_url}")
-            if 'Referer' in curl_headers:
-                print(f"   Referer: {curl_headers['Referer']}")
-            if 'Cookie' in curl_headers:
+            ref_hdr = _get_header_ci(curl_headers, 'Referer')
+            if ref_hdr:
+                print(f"   Referer: {ref_hdr}")
+            if _get_header_ci(curl_headers, 'Cookie'):
                 print(f"   Session Cookies: Included")
         else:
             urls = parse_multiple_urls(user_input)
@@ -4490,6 +4518,8 @@ if __name__ == "__main__":
                         print(f"✨ Found available episodes: {min_ep} to {max_ep} ({max_ep - min_ep + 1} episodes total)")
                     else:
                         print(f"ℹ️  Episode {pattern.current_episode} identified")
+                        if not custom_headers:
+                            print("💡 Tip: If this site has a browser check, open it in your browser, Copy as cURL from DevTools, and paste the cURL command here.")
 
                     sample_u = urls[0][0] if isinstance(urls[0], tuple) else urls[0]
                     try:
@@ -4535,9 +4565,9 @@ if __name__ == "__main__":
                         else:
                             print(f"\n🎬 Selected: Episode {selected_episodes[0]} from '{pattern.series_title}'")
 
-        referer_input = None
-        if custom_headers and 'Referer' in custom_headers:
-            referer_input = custom_headers.get('Referer')
+        referer_input = _get_header_ci(custom_headers, 'Referer')
+        if referer_input:
+            pass
         elif any(_is_stream_manifest_url(u[0] if isinstance(u, tuple) else u) for u in urls):
             referer_input = input(
                 "\n🌐 Stream manifest (.m3u8) detected.\n"

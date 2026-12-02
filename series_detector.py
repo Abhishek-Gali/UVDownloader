@@ -383,7 +383,45 @@ _COOKIE_LOCK = threading.RLock()
 _NETOUT_SEASON_CACHE: dict = {}
 _doh_cache: dict = {}
 _domain_cookies: dict = {}
+_domain_headers: dict = {}
 _COOKIE_CACHE_FILE = os.path.join(tempfile.gettempdir(), "uvd_session_cookies.json")
+
+
+def seed_session_from_headers(url: str, headers: Optional[dict]) -> None:
+    """Seed per-domain session cookies and safe request headers from user-supplied browser headers (e.g. DevTools cURL)."""
+    if not url or not headers or not isinstance(headers, dict):
+        return
+    domain = (urlparse(url).netloc or '').split(':')[0].lower()
+    if not domain:
+        return
+
+    cookie_str = None
+    safe_headers = {}
+    skip_keys = {'cookie', 'host', 'content-length', 'accept-encoding', 'connection'}
+    for k, v in headers.items():
+        if not k or v is None:
+            continue
+        kl = k.strip().lower()
+        if kl == 'cookie':
+            cookie_str = str(v)
+        elif kl not in skip_keys and not kl.startswith(':'):
+            safe_headers[k.strip()] = str(v)
+
+    with _COOKIE_LOCK:
+        if cookie_str:
+            dom_ck = _domain_cookies.setdefault(domain, {})
+            for part in cookie_str.split(';'):
+                part = part.strip()
+                if '=' in part:
+                    ck_name, ck_val = part.split('=', 1)
+                    ck_name = ck_name.strip()
+                    if ck_name:
+                        dom_ck[ck_name] = ck_val.strip()
+        if safe_headers:
+            _domain_headers.setdefault(domain, {}).update(safe_headers)
+
+    if cookie_str:
+        _save_domain_cookies()
 
 
 def _load_domain_cookies() -> None:
@@ -445,23 +483,179 @@ def resolve_doh_ip(domain: str) -> Optional[str]:
     return None
 
 
+def _fetch_with_playwright(
+    url: str,
+    domain: str,
+    doh_ip: Optional[str],
+    cookies: dict,
+    req_headers: dict,
+    visible: bool = False,
+) -> Optional[str]:
+    """Fetch page HTML using Playwright (headless or visible UI for user-completed checks)."""
+    if visible and sys.platform.startswith('linux') and not os.environ.get('DISPLAY') and not os.environ.get('WAYLAND_DISPLAY'):
+        return None
+
+    try:
+        from stream_sniffer import is_sniffer_available, _find_browser_channel, _SNIFFER_SEMAPHORE
+        if not is_sniffer_available():
+            return None
+        from playwright.sync_api import sync_playwright
+    except Exception:
+        return None
+
+    _SNIFFER_SEMAPHORE.acquire()
+    try:
+        with sync_playwright() as p:
+            channel = _find_browser_channel()
+            launch_kwargs = {
+                "headless": not visible,
+                "args": [
+                    "--disable-blink-features=AutomationControlled",
+                    "--autoplay-policy=no-user-gesture-required",
+                    "--enable-features=DnsOverHttps",
+                    "--dns-over-https-mode=secure",
+                    "--dns-over-https-templates=https://dns.google/dns-query{?dns}"
+                ]
+            }
+            if channel:
+                launch_kwargs["channel"] = channel
+            rules = []
+            if doh_ip:
+                rules.append(f"MAP {domain} {doh_ip}")
+            for host in ["vsembed.ru", "vidsrc.fyi", "stellarconductornexus.com", "vidsrc.mov"]:
+                hip = resolve_doh_ip(host)
+                if hip:
+                    rules.append(f"MAP {host} {hip}")
+            if rules:
+                launch_kwargs["args"].append(f"--host-resolver-rules={', '.join(rules)}")
+
+            try:
+                browser = p.chromium.launch(**launch_kwargs)
+            except Exception:
+                launch_kwargs.pop("channel", None)
+                browser = p.chromium.launch(**launch_kwargs)
+
+            try:
+                ctx_kwargs = {"viewport": {"width": 1280, "height": 720}}
+                ua = next((v for k, v in req_headers.items() if k.lower() == 'user-agent'), None)
+                if ua:
+                    ctx_kwargs["user_agent"] = ua
+                context = browser.new_context(**ctx_kwargs)
+                context.add_init_script("Object.defineProperty(navigator, 'webdriver', { get: () => undefined });")
+
+                if cookies:
+                    try:
+                        pw_cookies = [
+                            {"name": k, "value": v, "domain": domain, "path": "/"}
+                            for k, v in cookies.items()
+                        ]
+                        context.add_cookies(pw_cookies)
+                    except Exception:
+                        pass
+
+                page = context.new_page()
+                page.route("**/*disable-devtool*", lambda r: r.abort())
+                if visible:
+                    print(f"🌐 Opening browser window for {domain} — please complete any check in the window if prompted...")
+                try:
+                    page.goto(url, timeout=20000, wait_until="domcontentloaded")
+                except Exception:
+                    pass
+
+                interstitial_selectors = [
+                    '#b', 'button:has-text("Continue")', 'a:has-text("Continue")',
+                    'button:has-text("Proceed")', 'a:has-text("Proceed")',
+                ]
+
+                content = None
+                max_polls = 180 if visible else 25
+                for _ in range(max_polls):
+                    if page.is_closed():
+                        break
+                    page.wait_for_timeout(500)
+                    if not visible:
+                        try:
+                            for sel in interstitial_selectors:
+                                btn = page.locator(sel).first
+                                if btn.is_visible(timeout=80) and btn.is_enabled(timeout=80):
+                                    btn.click(force=True, timeout=500)
+                                    page.wait_for_timeout(300)
+                                    break
+                        except Exception:
+                            pass
+
+                    try:
+                        curr_title = page.title().lower()
+                        if curr_title and not any(x in curr_title for x in ["quick check", "just a moment", "loading", "attention required"]):
+                            try:
+                                page.wait_for_selector(".ep-card, #movie-episodes a, .season-pill, .ep-item, .ssl-item, .episode-item", timeout=1500)
+                            except Exception:
+                                pass
+                            c = page.content()
+                            if len(c) > 1000 and not any(x in c.lower() for x in ["quick check", "just a moment", "attention required"]):
+                                if len(c) < 55000 and ".ep-card" not in c and any(kw in c.lower() for kw in ["movie-episodes", "season-pill", "episodes"]):
+                                    page.wait_for_timeout(1000)
+                                    c = page.content()
+                                content = c
+                                break
+                    except Exception:
+                        pass
+
+                # Cache domain cookies and User-Agent from browser session
+                try:
+                    cks = context.cookies()
+                    if cks:
+                        with _COOKIE_LOCK:
+                            for ck in cks:
+                                dom = (ck.get('domain') or '').lstrip('.') or domain
+                                if ck.get('name') and ck.get('value'):
+                                    _domain_cookies.setdefault(dom, {})[ck['name']] = ck['value']
+                        _save_domain_cookies()
+                    if content and not page.is_closed():
+                        browser_ua = page.evaluate("navigator.userAgent")
+                        if browser_ua and "HeadlessChrome" not in browser_ua:
+                            with _COOKIE_LOCK:
+                                _domain_headers.setdefault(domain, {})['User-Agent'] = browser_ua
+                except Exception:
+                    pass
+
+                return content
+            finally:
+                try:
+                    browser.close()
+                except Exception:
+                    pass
+    except Exception:
+        return None
+    finally:
+        _SNIFFER_SEMAPHORE.release()
+
+
 def fetch_page_html(url: str, timeout: float = 15.0) -> Optional[str]:
-    """Fetch webpage HTML using curl_cffi with DoH resolution and cookie caching, falling back to headless Playwright."""
+    """Fetch webpage HTML using curl_cffi with DoH resolution and cookie caching, falling back to Playwright (headless, then visible UI)."""
     _load_domain_cookies()
-    domain = (urlparse(url).netloc or '').split(':')[0]
+    domain = (urlparse(url).netloc or '').split(':')[0].lower()
     doh_ip = resolve_doh_ip(domain)
     curl_opts = {}
     if doh_ip:
         from curl_cffi.curl import CurlOpt
         curl_opts[CurlOpt.RESOLVE] = [f"{domain}:443:{doh_ip}"]
 
-    # 1. Fast attempt with curl_cffi using cached cookies
+    # 1. Fast attempt with curl_cffi using cached cookies & user-supplied headers
     with _COOKIE_LOCK:
         cookies = dict(_domain_cookies.get(domain, {}))
+        req_headers = dict(_domain_headers.get(domain, {}))
     for _ in range(2):
         try:
             from curl_cffi import requests as c_requests
-            r = c_requests.get(url, impersonate="chrome", timeout=timeout, cookies=cookies, curl_options=curl_opts)
+            r = c_requests.get(
+                url,
+                impersonate="chrome",
+                timeout=timeout,
+                cookies=cookies,
+                headers=req_headers or None,
+                curl_options=curl_opts
+            )
             if r.status_code == 200 and len(r.text) > 1000:
                 t_lower = r.text.lower()
                 if "quick check" not in t_lower and "just a moment" not in t_lower and "attention required" not in t_lower:
@@ -476,125 +670,11 @@ def fetch_page_html(url: str, timeout: float = 15.0) -> Optional[str]:
         except Exception:
             pass
 
-    # 2. Headless Playwright fallback (serialized with _SNIFFER_SEMAPHORE to avoid concurrent Chromium spikes)
-    try:
-        from stream_sniffer import is_sniffer_available, _find_browser_channel, _SNIFFER_SEMAPHORE
-        if is_sniffer_available():
-            from playwright.sync_api import sync_playwright
-            _SNIFFER_SEMAPHORE.acquire()
-            try:
-                with sync_playwright() as p:
-                    channel = _find_browser_channel()
-                    launch_kwargs = {
-                        "headless": True,
-                        "args": [
-                            "--disable-blink-features=AutomationControlled",
-                            "--autoplay-policy=no-user-gesture-required",
-                            "--enable-features=DnsOverHttps",
-                            "--dns-over-https-mode=secure",
-                            "--dns-over-https-templates=https://dns.google/dns-query{?dns}"
-                        ]
-                    }
-                    if channel:
-                        launch_kwargs["channel"] = channel
-                    rules = []
-                    if doh_ip:
-                        rules.append(f"MAP {domain} {doh_ip}")
-                    for host in ["vsembed.ru", "vidsrc.fyi", "stellarconductornexus.com", "vidsrc.mov"]:
-                        hip = resolve_doh_ip(host)
-                        if hip:
-                            rules.append(f"MAP {host} {hip}")
-                    if rules:
-                        launch_kwargs["args"].append(f"--host-resolver-rules={', '.join(rules)}")
-
-                    try:
-                        browser = p.chromium.launch(**launch_kwargs)
-                    except Exception:
-                        launch_kwargs.pop("channel", None)
-                        browser = p.chromium.launch(**launch_kwargs)
-
-                    try:
-                        context = browser.new_context(viewport={"width": 1280, "height": 720})
-                        context.add_init_script("Object.defineProperty(navigator, 'webdriver', { get: () => undefined });")
-
-                        # Pre-seed clearance cookies if cached
-                        if cookies:
-                            try:
-                                pw_cookies = [
-                                    {"name": k, "value": v, "domain": domain, "path": "/"}
-                                    for k, v in cookies.items()
-                                ]
-                                context.add_cookies(pw_cookies)
-                            except Exception:
-                                pass
-
-                        page = context.new_page()
-                        page.route("**/*disable-devtool*", lambda r: r.abort())
-                        try:
-                            page.goto(url, timeout=20000, wait_until="domcontentloaded")
-                        except Exception:
-                            pass
-
-                        interstitial_selectors = [
-                            '#b', 'button:has-text("Continue")', 'a:has-text("Continue")',
-                            'button:has-text("Proceed")', 'a:has-text("Proceed")',
-                        ]
-
-                        content = None
-                        for _ in range(25):
-                            page.wait_for_timeout(500)
-                            try:
-                                for sel in interstitial_selectors:
-                                    btn = page.locator(sel).first
-                                    if btn.is_visible(timeout=80) and btn.is_enabled(timeout=80):
-                                        btn.click(force=True, timeout=500)
-                                        page.wait_for_timeout(300)
-                                        break
-                            except Exception:
-                                pass
-
-                            try:
-                                curr_title = page.title().lower()
-                                if curr_title and not any(x in curr_title for x in ["quick check", "just a moment", "loading", "attention required"]):
-                                    try:
-                                        page.wait_for_selector(".ep-card, #movie-episodes a, .season-pill, .ep-item, .ssl-item, .episode-item", timeout=1500)
-                                    except Exception:
-                                        pass
-                                    c = page.content()
-                                    if len(c) > 1000 and not any(x in c.lower() for x in ["quick check", "just a moment", "attention required"]):
-                                        if len(c) < 55000 and ".ep-card" not in c and any(kw in c.lower() for kw in ["movie-episodes", "season-pill", "episodes"]):
-                                            page.wait_for_timeout(1000)
-                                            c = page.content()
-                                        content = c
-                                        break
-                            except Exception:
-                                pass
-
-                        # Cache domain cookies from browser session
-                        try:
-                            cks = context.cookies()
-                            if cks:
-                                with _COOKIE_LOCK:
-                                    for ck in cks:
-                                        dom = (ck.get('domain') or '').lstrip('.') or domain
-                                        if ck.get('name') and ck.get('value'):
-                                            _domain_cookies.setdefault(dom, {})[ck['name']] = ck['value']
-                                _save_domain_cookies()
-                        except Exception:
-                            pass
-
-                        return content
-                    finally:
-                        try:
-                            browser.close()
-                        except Exception:
-                            pass
-            finally:
-                _SNIFFER_SEMAPHORE.release()
-    except Exception:
-        pass
-
-    return None
+    # 2. Headless Playwright fallback, then visible browser fallback for user-completed checks
+    content = _fetch_with_playwright(url, domain, doh_ip, cookies, req_headers, visible=False)
+    if content:
+        return content
+    return _fetch_with_playwright(url, domain, doh_ip, cookies, req_headers, visible=True)
 
 
 def is_soft_404_or_home(html: str, target_url: str, pattern: Optional[EpisodePattern] = None) -> bool:
@@ -993,8 +1073,9 @@ def check_episode_exists(url: str, pattern: Optional[EpisodePattern] = None, tim
             curl_opts[CurlOpt.RESOLVE] = [f"{domain}:443:{doh_ip}"]
         with _COOKIE_LOCK:
             cookies = dict(_domain_cookies.get(domain, {}))
+            req_headers = dict(_domain_headers.get(domain, {}))
         for attempt in range(2):
-            resp = c_requests.get(url, impersonate="chrome", timeout=timeout, cookies=cookies, allow_redirects=True, curl_options=curl_opts)
+            resp = c_requests.get(url, impersonate="chrome", timeout=timeout, cookies=cookies, headers=req_headers or None, allow_redirects=True, curl_options=curl_opts)
             if resp.status_code == 200:
                 final_path = (urlparse(resp.url).path or '').strip()
                 if final_path in ('', '/', '/index.html', '/index.php'):
@@ -1012,16 +1093,20 @@ def check_episode_exists(url: str, pattern: Optional[EpisodePattern] = None, tim
     # Fallback with standard urllib
     try:
         import urllib.request
-        req = urllib.request.Request(
-            url,
-            headers={
-                "User-Agent": (
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/124.0.0.0 Safari/537.36"
-                )
-            }
-        )
+        with _COOKIE_LOCK:
+            cookies = dict(_domain_cookies.get(domain, {}))
+            req_headers = dict(_domain_headers.get(domain, {}))
+        fallback_headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/124.0.0.0 Safari/537.36"
+            )
+        }
+        fallback_headers.update(req_headers)
+        if cookies and not any(k.lower() == 'cookie' for k in fallback_headers):
+            fallback_headers['Cookie'] = "; ".join(f"{k}={v}" for k, v in cookies.items())
+        req = urllib.request.Request(url, headers=fallback_headers)
         with urllib.request.urlopen(req, timeout=timeout) as response:
             if response.status == 200:
                 final_url = response.geturl()
