@@ -85,7 +85,7 @@ From Python 3.11 onwards, many macOS and Linux systems restrict global `pip inst
 Run these three commands in order:
 
 ```bash
-python3 -m venv venv
+python -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
 ```
@@ -233,7 +233,7 @@ downloads/
 If a download was interrupted, run:
 
 ```bash
-python3 cleanup_downloads.py
+python cleanup_downloads.py
 ```
 
 This only deletes incomplete files (`.part`, `.ytdl`, temp fragments).
@@ -245,7 +245,7 @@ This only deletes incomplete files (`.part`, `.ytdl`, temp fragments).
 ```bash
 git clone https://github.com/pH-7/Download-Simply-Videos-From-YouTube.git
 cd Download-Simply-Videos-From-YouTube
-python3 -m venv venv
+python -m venv venv
 source venv/bin/activate    # Windows: venv\Scripts\activate
 pip install -r requirements.txt
 ```
