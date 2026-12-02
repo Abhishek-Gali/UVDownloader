@@ -484,6 +484,19 @@ def resolve_doh_ip(domain: str) -> Optional[str]:
     return None
 
 
+def _detect_browser_channel() -> Optional[str]:
+    """Return available Chromium channel ('chrome' or 'msedge') via browser_launcher."""
+    try:
+        from browser_launcher import find_browser_executable
+        if find_browser_executable("chrome"):
+            return "chrome"
+        if find_browser_executable("edge"):
+            return "msedge"
+    except Exception:
+        pass
+    return None
+
+
 def _fetch_with_playwright(
     url: str,
     domain: str,
@@ -491,23 +504,38 @@ def _fetch_with_playwright(
     cookies: dict,
     req_headers: dict,
     visible: bool = False,
+    cancel_event: Optional[threading.Event] = None,
 ) -> Optional[str]:
     """Fetch page HTML using Playwright (headless or visible UI for user-completed checks)."""
+    if cancel_event and cancel_event.is_set():
+        return None
     if visible and sys.platform.startswith('linux') and not os.environ.get('DISPLAY') and not os.environ.get('WAYLAND_DISPLAY'):
         return None
 
     try:
-        from stream_sniffer import is_sniffer_available, _find_browser_channel, _SNIFFER_SEMAPHORE
-        if not is_sniffer_available():
+        import importlib.util
+        if importlib.util.find_spec("playwright") is None:
             return None
         from playwright.sync_api import sync_playwright
+        from browser_launcher import _BROWSER_SEMAPHORE
     except Exception:
         return None
 
-    _SNIFFER_SEMAPHORE.acquire()
+    import time
+    acquired = False
+    sem_deadline = time.monotonic() + 20.0
+    while time.monotonic() < sem_deadline:
+        if cancel_event and cancel_event.is_set():
+            return None
+        if _BROWSER_SEMAPHORE.acquire(timeout=0.5):
+            acquired = True
+            break
+    if not acquired:
+        return None
+
     try:
         with sync_playwright() as p:
-            channel = _find_browser_channel()
+            channel = _detect_browser_channel()
             launch_kwargs = {
                 "headless": not visible,
                 "args": [
@@ -569,9 +597,9 @@ def _fetch_with_playwright(
                 ]
 
                 content = None
-                max_polls = 180 if visible else 25
+                max_polls = 60 if visible else 25
                 for _ in range(max_polls):
-                    if page.is_closed():
+                    if (cancel_event and cancel_event.is_set()) or page.is_closed():
                         break
                     page.wait_for_timeout(500)
                     if not visible:
@@ -629,11 +657,18 @@ def _fetch_with_playwright(
     except Exception:
         return None
     finally:
-        _SNIFFER_SEMAPHORE.release()
+        _BROWSER_SEMAPHORE.release()
 
 
-def fetch_page_html(url: str, timeout: float = 15.0) -> Optional[str]:
-    """Fetch webpage HTML using curl_cffi with DoH resolution and cookie caching, falling back to Playwright (headless, then visible UI)."""
+def fetch_page_html(
+    url: str,
+    timeout: float = 15.0,
+    allow_visible: bool = False,
+    cancel_event: Optional[threading.Event] = None,
+) -> Optional[str]:
+    """Fetch webpage HTML using curl_cffi with DoH resolution and cookie caching, falling back to headless Playwright."""
+    if cancel_event and cancel_event.is_set():
+        return None
     _load_domain_cookies()
     domain = (urlparse(url).netloc or '').split(':')[0].lower()
     doh_ip = resolve_doh_ip(domain)
@@ -647,6 +682,8 @@ def fetch_page_html(url: str, timeout: float = 15.0) -> Optional[str]:
         cookies = dict(_domain_cookies.get(domain, {}))
         req_headers = dict(_domain_headers.get(domain, {}))
     for _ in range(2):
+        if cancel_event and cancel_event.is_set():
+            return None
         try:
             from curl_cffi import requests as c_requests
             r = c_requests.get(
@@ -671,11 +708,18 @@ def fetch_page_html(url: str, timeout: float = 15.0) -> Optional[str]:
         except Exception:
             pass
 
-    # 2. Headless Playwright fallback, then visible browser fallback for user-completed checks
-    content = _fetch_with_playwright(url, domain, doh_ip, cookies, req_headers, visible=False)
-    if content:
+    if cancel_event and cancel_event.is_set():
+        return None
+
+    # 2. Headless Playwright fallback (only open visible browser if explicitly allowed)
+    content = _fetch_with_playwright(
+        url, domain, doh_ip, cookies, req_headers, visible=False, cancel_event=cancel_event
+    )
+    if content or not allow_visible:
         return content
-    return _fetch_with_playwright(url, domain, doh_ip, cookies, req_headers, visible=True)
+    return _fetch_with_playwright(
+        url, domain, doh_ip, cookies, req_headers, visible=True, cancel_event=cancel_event
+    )
 
 
 def is_soft_404_or_home(html: str, target_url: str, pattern: Optional[EpisodePattern] = None) -> bool:
@@ -1001,8 +1045,15 @@ def extract_episodes_from_page_content(html: str, pattern: EpisodePattern) -> Li
     return eps
 
 
-def check_episode_exists(url: str, pattern: Optional[EpisodePattern] = None, timeout: float = 8.0) -> bool:
+def check_episode_exists(
+    url: str,
+    pattern: Optional[EpisodePattern] = None,
+    timeout: float = 8.0,
+    cancel_event: Optional[threading.Event] = None,
+) -> bool:
     """Fast check whether an episode URL exists on the target web server, filtering out soft-404 homepages."""
+    if cancel_event and cancel_event.is_set():
+        return False
     _load_domain_cookies()
     domain = (urlparse(url).netloc or '').split(':')[0].lower()
 
@@ -1076,6 +1127,8 @@ def check_episode_exists(url: str, pattern: Optional[EpisodePattern] = None, tim
             cookies = dict(_domain_cookies.get(domain, {}))
             req_headers = dict(_domain_headers.get(domain, {}))
         for attempt in range(2):
+            if cancel_event and cancel_event.is_set():
+                return False
             resp = c_requests.get(url, impersonate="chrome", timeout=timeout, cookies=cookies, headers=req_headers or None, allow_redirects=True, curl_options=curl_opts)
             if resp.status_code == 200:
                 final_path = (urlparse(resp.url).path or '').strip()
@@ -1085,7 +1138,11 @@ def check_episode_exists(url: str, pattern: Optional[EpisodePattern] = None, tim
                     return False
                 return True
             if resp.status_code in (403, 429, 503) and attempt == 0:
-                time.sleep(1.5)
+                if cancel_event:
+                    if cancel_event.wait(1.5):
+                        return False
+                else:
+                    time.sleep(1.5)
                 continue
             return False
     except Exception:
@@ -1126,7 +1183,8 @@ def probe_series_range(
     pattern: EpisodePattern,
     max_forward: int = 50,
     html: Optional[str] = None,
-    return_titles: bool = False
+    return_titles: bool = False,
+    cancel_event: Optional[threading.Event] = None,
 ):
     """
     Probe the website to determine the minimum and maximum available episodes in the series.
@@ -1134,11 +1192,13 @@ def probe_series_range(
     """
     current = pattern.current_episode
     ep_titles = {}
+    if cancel_event and cancel_event.is_set():
+        return (current, current, ep_titles) if return_titles else (current, current)
 
     # Step 1: Attempt to extract episode links directly from the series page
     try:
         if not html:
-            html = fetch_page_html(pattern.original_url)
+            html = fetch_page_html(pattern.original_url, cancel_event=cancel_event) if cancel_event else fetch_page_html(pattern.original_url)
         if html:
             discovered, ep_titles = extract_episodes_and_titles(html, pattern, pattern.season_number)
             if len(discovered) > 1:
@@ -1180,6 +1240,8 @@ def probe_series_range(
             ep_cursor = current - 1
             stopped = False
             while not stopped and ep_cursor >= 1:
+                if cancel_event and cancel_event.is_set():
+                    break
                 batch_start = max(1, ep_cursor - batch_size + 1)
                 batch = list(range(ep_cursor, batch_start - 1, -1))
                 if len(batch) == 1:
@@ -1213,7 +1275,11 @@ def probe_series_range(
                 if stopped:
                     break
                 ep_cursor = batch_start - 1
-                time.sleep(0.4)
+                if cancel_event:
+                    if cancel_event.wait(0.4):
+                        break
+                else:
+                    time.sleep(0.4)
     elif current == 1:
         if check_episode_exists(pattern.format_url(0), pattern=pattern):
             min_ep = 0
@@ -1229,6 +1295,8 @@ def probe_series_range(
     stopped = False
 
     while not stopped and (ep_start - current) <= max_forward:
+        if cancel_event and cancel_event.is_set():
+            break
         batch_end = min(ep_start + batch_size, current + max_forward + 1)
         batch = list(range(ep_start, batch_end))
         if not batch:
@@ -1256,7 +1324,11 @@ def probe_series_range(
             if stopped:
                 break
             ep_start = batch_end
-            time.sleep(0.4)
+            if cancel_event:
+                if cancel_event.wait(0.4):
+                    break
+            else:
+                time.sleep(0.4)
 
     if return_titles:
         return min_ep, max_ep, ep_titles
@@ -1293,7 +1365,11 @@ def parse_range_string(range_str: str, min_bound: int = 1, max_bound: int = 100)
     return sorted(episodes) if episodes else None
 
 
-def probe_all_seasons(pattern: EpisodePattern, max_forward_episodes: int = 50) -> MultiSeasonSeries:
+def probe_all_seasons(
+    pattern: EpisodePattern,
+    max_forward_episodes: int = 50,
+    cancel_event: Optional[threading.Event] = None,
+) -> MultiSeasonSeries:
     """
     Probe the current season and all other available seasons (e.g. Season 1, Season 2, Season 3...)
     on the website, returning a MultiSeasonSeries with complete episode ranges and titles for each season.
@@ -1301,7 +1377,7 @@ def probe_all_seasons(pattern: EpisodePattern, max_forward_episodes: int = 50) -
     import html as html_lib
 
     # 1. Fetch main page HTML first
-    html = fetch_page_html(pattern.original_url)
+    html = fetch_page_html(pattern.original_url, cancel_event=cancel_event) if cancel_event else fetch_page_html(pattern.original_url)
 
     # Enrich main series title and poster if canonical metadata is present in HTML
     canonical_title = None
@@ -1315,7 +1391,10 @@ def probe_all_seasons(pattern: EpisodePattern, max_forward_episodes: int = 50) -
     effective_main_title = canonical_title or pattern.main_series_title or pattern.series_title
 
     def _safe_probe(p, h=None):
-        res = probe_series_range(p, max_forward=max_forward_episodes, html=h, return_titles=True)
+        if cancel_event:
+            res = probe_series_range(p, max_forward=max_forward_episodes, html=h, return_titles=True, cancel_event=cancel_event)
+        else:
+            res = probe_series_range(p, max_forward=max_forward_episodes, html=h, return_titles=True)
         if isinstance(res, tuple):
             if len(res) >= 3:
                 return res[0], res[1], res[2]
@@ -1345,6 +1424,8 @@ def probe_all_seasons(pattern: EpisodePattern, max_forward_episodes: int = 50) -
         discovered_seasons = extract_seasons_from_page_content(html, pattern)
 
     for s in discovered_seasons:
+        if cancel_event and cancel_event.is_set():
+            break
         if s in seasons_dict:
             continue
         s_url = pattern.format_season_url(s, 1)
@@ -1366,7 +1447,7 @@ def probe_all_seasons(pattern: EpisodePattern, max_forward_episodes: int = 50) -
             )
         else:
             # Fetch the season's page HTML to get full episode list & titles
-            s_html = fetch_page_html(s_url)
+            s_html = fetch_page_html(s_url, cancel_event=cancel_event) if cancel_event else fetch_page_html(s_url)
             if s_html:
                 min_s, max_s, fetched_titles = _safe_probe(cand_p, s_html)
                 if s_eps and max_s < max(s_eps):
@@ -1402,7 +1483,7 @@ def probe_all_seasons(pattern: EpisodePattern, max_forward_episodes: int = 50) -
                 )
 
     # 4. Fallback checks for season 1 if not discovered
-    if len(seasons_dict) == 1 and curr_season_num > 1:
+    if not (cancel_event and cancel_event.is_set()) and len(seasons_dict) == 1 and curr_season_num > 1:
         candidates = [
             pattern.format_season_url(1, 1, omit_season_slug=True),
             pattern.format_season_url(1, 1, omit_season_slug=False)
@@ -1425,7 +1506,7 @@ def probe_all_seasons(pattern: EpisodePattern, max_forward_episodes: int = 50) -
                     break
 
     # 5. Fallback checks for forward seasons if pattern had no season in original URL
-    if pattern.season_number is None and 2 not in seasons_dict:
+    if not (cancel_event and cancel_event.is_set()) and pattern.season_number is None and 2 not in seasons_dict:
         cand2 = pattern.format_season_url(2, 1)
         cand2_p = detect_episode_pattern(cand2)
         if cand2_p:
@@ -1451,12 +1532,17 @@ def probe_all_seasons(pattern: EpisodePattern, max_forward_episodes: int = 50) -
     )
 
 
-def detect_series_from_page(url: str) -> Optional[EpisodePattern]:
+def detect_series_from_page(
+    url: str,
+    cancel_event: Optional[threading.Event] = None,
+) -> Optional[EpisodePattern]:
     """
     Detect an EpisodePattern either directly from the URL or, if the URL is a
     series overview/landing page without an episode number, by scanning the page's
     links for episode URLs on the same host.
     """
+    if cancel_event and cancel_event.is_set():
+        return None
     direct = detect_episode_pattern(url)
     if direct:
         return direct
@@ -1472,7 +1558,7 @@ def detect_series_from_page(url: str) -> Optional[EpisodePattern]:
     if not domain or any(ex in domain for ex in EXCLUDED_DOMAINS):
         return None
 
-    html = fetch_page_html(url)
+    html = fetch_page_html(url, cancel_event=cancel_event) if cancel_event else fetch_page_html(url)
     if not html:
         return None
 

@@ -79,7 +79,10 @@ def append_system_log(msg: str):
 class LogTeeRedirector:
     """Tees stdout/stderr to console and web log stream buffer."""
     def __init__(self, original_stream):
+        while isinstance(original_stream, LogTeeRedirector):
+            original_stream = original_stream.original_stream
         self.original_stream = original_stream
+        self._tls = threading.local()
 
     def isatty(self):
         if hasattr(self.original_stream, 'isatty'):
@@ -92,16 +95,22 @@ class LogTeeRedirector:
         raise OSError("fileno not available")
 
     def write(self, text: str):
-        if self.original_stream:
-            try:
-                self.original_stream.write(text)
-                self.original_stream.flush()
-            except Exception:
-                pass
-        if text and text.strip():
-            for line in text.splitlines():
-                if line.strip():
-                    append_system_log(line.strip())
+        if getattr(self._tls, 'in_write', False):
+            return
+        self._tls.in_write = True
+        try:
+            if self.original_stream:
+                try:
+                    self.original_stream.write(text)
+                    self.original_stream.flush()
+                except Exception:
+                    pass
+            if text and text.strip():
+                for line in text.splitlines():
+                    if line.strip():
+                        append_system_log(line.strip())
+        finally:
+            self._tls.in_write = False
 
     def flush(self):
         if self.original_stream:
@@ -897,6 +906,12 @@ def cancel_task(task_id: str):
             ev.set()
         if task.get("status") in ("queued", "running"):
             task["status"] = "cancelling"
+    try:
+        import download as _dl_mod
+        with _dl_mod._STREAM_CACHE_LOCK:
+            _dl_mod._STREAM_CACHE_COND.notify_all()
+    except Exception:
+        pass
     return {"success": True, "task_id": task_id, "message": "Cancellation requested."}
 
 
@@ -1093,6 +1108,11 @@ if os.path.exists(WEB_DIR):
 def run_server(host: str = "127.0.0.1", port: int = 8000, open_browser: bool = False):
     """Starts the Uvicorn web server."""
     import uvicorn
+    try:
+        from download import disable_windows_quick_edit
+        disable_windows_quick_edit()
+    except Exception:
+        pass
 
     print("=" * 65)
     print("🚀 Universal Video Downloader - Web GUI & REST API")

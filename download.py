@@ -342,9 +342,56 @@ def extract_and_export_browser_cookies(browser_name: str) -> Optional[str]:
         return None
 
 _IS_TTY = sys.stdout.isatty() if (sys.stdout and hasattr(sys.stdout, 'isatty')) else False
+_QUICK_EDIT_DISABLED = False
+
+
+def disable_windows_quick_edit() -> bool:
+    """
+    Disable Windows Console QuickEdit Mode on interactive terminals so clicking
+    inside cmd.exe/PowerShell never pauses stdout writes and freezes downloads.
+    Restores the original console input mode cleanly on process exit.
+    """
+    global _QUICK_EDIT_DISABLED
+    if os.name != 'nt' or _QUICK_EDIT_DISABLED:
+        return False
+    if not (sys.stdin and hasattr(sys.stdin, 'isatty') and sys.stdin.isatty()):
+        return False
+    try:
+        import atexit
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.windll.kernel32
+        STD_INPUT_HANDLE = -10
+        STD_OUTPUT_HANDLE = -11
+        ENABLE_QUICK_EDIT_MODE = 0x0040
+        ENABLE_EXTENDED_FLAGS = 0x0080
+        ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
+
+        h_in = kernel32.GetStdHandle(STD_INPUT_HANDLE)
+        orig_in_mode = wintypes.DWORD()
+        if h_in and h_in != -1 and kernel32.GetConsoleMode(h_in, ctypes.byref(orig_in_mode)):
+            new_in_mode = (orig_in_mode.value & ~ENABLE_QUICK_EDIT_MODE) | ENABLE_EXTENDED_FLAGS
+            if new_in_mode != orig_in_mode.value:
+                if kernel32.SetConsoleMode(h_in, new_in_mode):
+                    saved_mode = orig_in_mode.value
+                    atexit.register(lambda: kernel32.SetConsoleMode(h_in, saved_mode))
+            _QUICK_EDIT_DISABLED = True
+
+        h_out = kernel32.GetStdHandle(STD_OUTPUT_HANDLE)
+        orig_out_mode = wintypes.DWORD()
+        if h_out and h_out != -1 and kernel32.GetConsoleMode(h_out, ctypes.byref(orig_out_mode)):
+            if not (orig_out_mode.value & ENABLE_VIRTUAL_TERMINAL_PROCESSING):
+                kernel32.SetConsoleMode(h_out, orig_out_mode.value | ENABLE_VIRTUAL_TERMINAL_PROCESSING)
+        return _QUICK_EDIT_DISABLED
+    except Exception:
+        return False
+
+
 if os.name == 'nt' and _IS_TTY:
     try:
-        os.system('')  # Enable VT100 virtual terminal processing on Windows console
+        if not disable_windows_quick_edit():
+            os.system('')  # Fallback to enable VT100 virtual terminal processing
     except Exception:
         pass
 
@@ -490,8 +537,12 @@ class ClaudeLiveProgressTracker:
         with self.lock:
             self.completed_items += 1
             if self.is_tty:
-                sys.stdout.write('\r' + ' ' * 115 + '\r')
-                sys.stdout.flush()
+                with _CONSOLE_LOCK:
+                    try:
+                        sys.stdout.write('\r' + ' ' * 115 + '\r')
+                        sys.stdout.flush()
+                    except Exception:
+                        pass
             sz_str = f" ({format_bytes_size(size_bytes)})" if size_bytes else ""
             clean_t = os.path.basename(title) if title else f"Item {self.completed_items}"
             frag_suffix = ""
@@ -516,8 +567,12 @@ class ClaudeLiveProgressTracker:
         phase = primary.get('phase')
         if phase == 'sniffing':
             msg = f"\r  {C_AMBER}⠋{C_RESET} Sniffing stream manifest & bypassing Cloudflare... {C_DIM}[{self.completed_items}/{self.total_items}]{C_RESET}"
-            sys.stdout.write(msg.ljust(95))
-            sys.stdout.flush()
+            with _CONSOLE_LOCK:
+                try:
+                    sys.stdout.write(msg.ljust(95))
+                    sys.stdout.flush()
+                except Exception:
+                    pass
             return
 
         pct = primary.get('pct', 0.0)
@@ -530,14 +585,22 @@ class ClaudeLiveProgressTracker:
         frag_cnt = primary.get('frag_cnt')
         frag_str = f" │ {C_CYAN}🧩 {frag_idx or 0}/{frag_cnt} frags{C_RESET}" if (frag_cnt and frag_cnt > 0) else ""
         line = f"\r  {bar} │ {C_MINT}⚡ {speed_str}{C_RESET} │ {C_DIM}⏳ {eta_str}{C_RESET}{frag_str} │ {C_PURPLE}[{self.completed_items + 1}/{self.total_items}]{C_RESET} {clean_name}"
-        sys.stdout.write(line.ljust(115))
-        sys.stdout.flush()
+        with _CONSOLE_LOCK:
+            try:
+                sys.stdout.write(line.ljust(115))
+                sys.stdout.flush()
+            except Exception:
+                pass
 
     def finish(self, success_count: int, output_dir: str, stream_results: Optional[List[dict]] = None):
         if self.is_tty:
-            sys.stdout.write('\r' + ' ' * 115 + '\r')
-            sys.stdout.flush()
-        print()
+            with _CONSOLE_LOCK:
+                try:
+                    sys.stdout.write('\r' + ' ' * 115 + '\r')
+                    sys.stdout.flush()
+                except Exception:
+                    pass
+        safe_print()
         card_lines = [
             f"{C_MINT}● Success:{C_RESET}   {success_count} of {self.total_items} items downloaded successfully",
             f"{C_DIM}📁 Saved to:{C_RESET}  {output_dir}"
@@ -2147,13 +2210,120 @@ def get_available_formats(
         return []
 
 
+def _find_media_tool(tool_name: str) -> Optional[str]:
+    """Locate ffmpeg or ffprobe on PATH or in common Windows/local installation directories."""
+    import shutil
+    import glob
+
+    found = shutil.which(tool_name)
+    if found and os.path.isfile(found):
+        return found
+
+    exe_name = f"{tool_name}.exe" if os.name == 'nt' else tool_name
+    app_dir = os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        os.path.join(app_dir, exe_name),
+        os.path.join(app_dir, "bin", exe_name),
+        os.path.join(app_dir, "ffmpeg", "bin", exe_name),
+    ]
+
+    if os.name == 'nt':
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        prog_files = os.environ.get("ProgramFiles", r"C:\Program Files")
+        prog_files_x86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+        user_profile = os.environ.get("USERPROFILE", "")
+        candidates.extend([
+            os.path.join(local_app, "Microsoft", "WinGet", "Links", exe_name),
+            r"C:\ffmpeg\bin\\" + exe_name,
+            os.path.join(prog_files, "ffmpeg", "bin", exe_name),
+            os.path.join(prog_files_x86, "ffmpeg", "bin", exe_name),
+            os.path.join(user_profile, "scoop", "shims", exe_name),
+            r"C:\ProgramData\chocolatey\bin\\" + exe_name,
+        ])
+        if local_app:
+            winget_pkgs = os.path.join(local_app, "Microsoft", "WinGet", "Packages")
+            if os.path.isdir(winget_pkgs):
+                candidates.extend(glob.glob(os.path.join(winget_pkgs, "*FFmpeg*", "**", exe_name), recursive=True))
+
+    for cand in candidates:
+        if cand and os.path.isfile(cand):
+            return cand
+
+    if tool_name == "ffmpeg":
+        try:
+            import imageio_ffmpeg
+            exe = imageio_ffmpeg.get_ffmpeg_exe()
+            if exe and os.path.isfile(exe):
+                return exe
+        except Exception:
+            pass
+
+    return None
+
+
+def _find_ffmpeg_binary() -> Optional[str]:
+    return _find_media_tool("ffmpeg")
+
+
+def _find_ffprobe_binary() -> Optional[str]:
+    return _find_media_tool("ffprobe")
+
+
+def _vtt_to_srt(vtt_text: str) -> str:
+    """Convert WebVTT subtitle text to standard SubRip (.srt) format."""
+    text = vtt_text.lstrip('\ufeff').replace('\r\n', '\n').replace('\r', '\n')
+    blocks = re.split(r'\n{2,}', text)
+    srt_cues = []
+    cue_ts_re = re.compile(
+        r'^(?:(\d{1,2}):)?(\d{2}):(\d{2})[.,](\d{3})\s*-->\s*(?:(\d{1,2}):)?(\d{2}):(\d{2})[.,](\d{3})'
+    )
+
+    def _fmt_ts(h, m, s, ms):
+        hh = int(h) if h is not None else 0
+        return f"{hh:02d}:{int(m):02d}:{int(s):02d},{ms}"
+
+    idx = 1
+    for block in blocks:
+        lines = [ln for ln in block.split('\n') if ln.strip() != '']
+        if not lines:
+            continue
+        first_up = lines[0].strip().upper()
+        if first_up.startswith(('WEBVTT', 'NOTE', 'STYLE', 'REGION')):
+            continue
+
+        ts_line_idx = None
+        for i, ln in enumerate(lines):
+            if '-->' in ln:
+                ts_line_idx = i
+                break
+        if ts_line_idx is None:
+            continue
+
+        m = cue_ts_re.match(lines[ts_line_idx].strip())
+        if not m:
+            continue
+        start_ts = _fmt_ts(m.group(1), m.group(2), m.group(3), m.group(4))
+        end_ts = _fmt_ts(m.group(5), m.group(6), m.group(7), m.group(8))
+        payload = [re.sub(r'<[^>]+>', '', ln).strip() for ln in lines[ts_line_idx + 1:]]
+        payload = [ln for ln in payload if ln]
+        if not payload:
+            continue
+        srt_cues.append(f"{idx}\n{start_ts} --> {end_ts}\n" + "\n".join(payload))
+        idx += 1
+
+    return "\n\n".join(srt_cues) + ("\n" if srt_cues else "")
+
+
 def has_subtitle_stream(video_path: str) -> bool:
     """Check if a video file already has soft subtitle streams using ffprobe."""
     if not video_path or not os.path.isfile(video_path):
         return False
+    ffprobe_bin = _find_ffprobe_binary()
+    if not ffprobe_bin:
+        return False
     try:
-        cmd = ['ffprobe', '-v', 'error', '-show_entries', 'stream=codec_type', '-of', 'csv=p=0', video_path]
-        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        cmd = [ffprobe_bin, '-v', 'error', '-show_entries', 'stream=codec_type', '-of', 'csv=p=0', video_path]
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False, stdin=subprocess.DEVNULL, timeout=30)
         return 'subtitle' in res.stdout.lower()
     except Exception:
         return False
@@ -2194,18 +2364,20 @@ def embed_soft_subtitles(
 ) -> bool:
     """
     Download external .vtt/.srt subtitle tracks and mux them as soft subtitle streams
-    directly into the video file container (.mp4 or .mkv) using FFmpeg with 0 video re-encoding.
+    into the video container using FFmpeg (or save a sidecar .en.srt file if FFmpeg is absent).
     """
     if not video_file or not os.path.isfile(video_file) or not subtitle_tracks:
         return False
 
-    import shutil
-    if not shutil.which("ffmpeg"):
-        safe_print(f"⚠️  [Thread {thread_id}] FFmpeg not found on PATH; skipping subtitle embedding (install FFmpeg to enable soft subtitles).")
-        return False
-
     if has_subtitle_stream(video_file):
         return True
+
+    ffmpeg_bin = _find_ffmpeg_binary()
+    if not ffmpeg_bin:
+        base_no_ext = os.path.splitext(video_file)[0]
+        for existing_sidecar in (f"{base_no_ext}.en.srt", f"{base_no_ext}.en.vtt"):
+            if os.path.isfile(existing_sidecar) and os.path.getsize(existing_sidecar) > 30:
+                return True
 
     lang_map = {
         'en': 'English', 'eng': 'English',
@@ -2243,6 +2415,7 @@ def embed_soft_subtitles(
             'lang': norm_lang[:3] if len(norm_lang) == 3 else ('eng' if norm_lang == 'en' else norm_lang),
             'label': full_label,
             'default': is_default,
+            'referer': t.get('referer'),
             'headers': t.get('headers') or {}
         })
 
@@ -2299,6 +2472,8 @@ def embed_soft_subtitles(
                 for k, v in tr['headers'].items():
                     if k.lower() in ('referer', 'origin', 'user-agent'):
                         sub_headers[k] = v
+            if tr.get('referer') and not any(k.lower() == 'referer' for k in sub_headers):
+                sub_headers['Referer'] = tr['referer']
 
             ext = '.srt' if '.srt' in sub_url.lower() else '.vtt'
             sub_path = os.path.join(temp_dir, f"sub_{idx}{ext}")
@@ -2319,7 +2494,17 @@ def embed_soft_subtitles(
                     data = b""
                     try:
                         from curl_cffi import requests as c_requests
-                        r_sub = c_requests.get(sub_url, headers=sub_headers, impersonate="chrome", timeout=15)
+                        from curl_cffi.curl import CurlOpt
+                        c_opts = {}
+                        try:
+                            from series_detector import resolve_doh_ip
+                            sub_host = (urlparse(sub_url).netloc or '').split(':')[0].lower()
+                            sip = resolve_doh_ip(sub_host)
+                            if sip and sub_host:
+                                c_opts[CurlOpt.RESOLVE] = [f"{sub_host}:443:{sip}"]
+                        except Exception:
+                            pass
+                        r_sub = c_requests.get(sub_url, headers=sub_headers, impersonate="chrome", timeout=15, curl_options=c_opts)
                         if r_sub.status_code == 200:
                             data = r_sub.content
                     except Exception:
@@ -2339,11 +2524,47 @@ def embed_soft_subtitles(
         if not downloaded_sub_files:
             return False
 
+        def _save_sidecar_subtitle() -> bool:
+            base_no_ext = os.path.splitext(video_file)[0]
+            first_sub_path, _ = downloaded_sub_files[0]
+            try:
+                with open(first_sub_path, 'rb') as rf:
+                    raw_bytes = rf.read()
+                raw_text = raw_bytes.decode('utf-8', errors='replace')
+                if first_sub_path.lower().endswith('.vtt') or raw_text.lstrip('\ufeff').startswith('WEBVTT'):
+                    srt_text = _vtt_to_srt(raw_text)
+                    if srt_text.strip():
+                        sidecar_path = f"{base_no_ext}.en.srt"
+                        with open(sidecar_path, 'w', encoding='utf-8') as wf:
+                            wf.write(srt_text)
+                        safe_print(
+                            f"💬 [Thread {thread_id}] Saved sidecar English subtitle: "
+                            f"{os.path.basename(sidecar_path)} (auto-loaded by VLC/players)."
+                        )
+                        return True
+                orig_ext = os.path.splitext(first_sub_path)[1] or '.vtt'
+                sidecar_path = f"{base_no_ext}.en{orig_ext}"
+                with open(sidecar_path, 'wb') as wf:
+                    wf.write(raw_bytes)
+                safe_print(
+                    f"💬 [Thread {thread_id}] Saved sidecar English subtitle: "
+                    f"{os.path.basename(sidecar_path)} (auto-loaded by VLC/players)."
+                )
+                return True
+            except Exception:
+                return False
+
+        if not ffmpeg_bin:
+            safe_print(
+                f"ℹ️  [Thread {thread_id}] FFmpeg not found for MP4 muxing; saving external .srt subtitle next to video..."
+            )
+            return _save_sidecar_subtitle()
+
         ext = os.path.splitext(video_file)[1].lower()
         temp_mux_file = video_file + ".sub_muxing" + ext
         sub_codec = 'mov_text' if ext in ('.mp4', '.m4v', '.mov') else 'subrip'
 
-        ffmpeg_cmd = ['ffmpeg', '-y', '-i', video_file]
+        ffmpeg_cmd = [ffmpeg_bin, '-y', '-nostdin', '-i', video_file]
         for sub_p, _ in downloaded_sub_files:
             ffmpeg_cmd.extend(['-i', sub_p])
 
@@ -2365,7 +2586,7 @@ def embed_soft_subtitles(
 
         ffmpeg_cmd.append(temp_mux_file)
 
-        res = subprocess.run(ffmpeg_cmd, capture_output=True, text=True, check=False)
+        res = subprocess.run(ffmpeg_cmd, capture_output=True, text=True, check=False, stdin=subprocess.DEVNULL, timeout=300)
         if res.returncode == 0 and os.path.isfile(temp_mux_file) and os.path.getsize(temp_mux_file) > 1024:
             os.replace(temp_mux_file, video_file)
             sub_names = ", ".join(tr['label'] for _, tr in downloaded_sub_files)
@@ -2380,7 +2601,7 @@ def embed_soft_subtitles(
                     os.remove(temp_mux_file)
                 except Exception:
                     pass
-            return False
+            return _save_sidecar_subtitle()
 
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
@@ -2413,6 +2634,8 @@ class StreamPrefetcher:
     def start(self):
         if len(self.urls) <= 1 or not is_sniffer_available():
             return
+        if (self.browser_mode or "auto").lower().strip() == "visible":
+            return
         self.thread = threading.Thread(target=self._run, daemon=True, name="StreamPrefetcher")
         self.thread.start()
 
@@ -2442,9 +2665,12 @@ class StreamPrefetcher:
                 continue
 
             with _STREAM_CACHE_LOCK:
-                # Enforce sliding-window buffer_size so we only stay 1-2 episodes ahead
-                # (prevents Cloudflare rate-limits and signed .m3u8 token expiration)
-                while len(_STREAM_CACHE) >= self.buffer_size and not self.stop_event.is_set():
+                # Enforce sliding-window buffer_size over URLs belonging to this batch
+                # so stale entries from earlier probes never stall prefetching.
+                while (
+                    sum(1 for u in self.urls if u in _STREAM_CACHE) >= self.buffer_size
+                    and not self.stop_event.is_set()
+                ):
                     _STREAM_CACHE_COND.wait(timeout=1.0)
                 if self.stop_event.is_set():
                     break
@@ -2460,16 +2686,24 @@ class StreamPrefetcher:
                 time.sleep(0.1)
 
             if self.stop_event.is_set():
+                with _STREAM_CACHE_LOCK:
+                    if _ACTIVE_PREFETCH_URL == target_url:
+                        _ACTIVE_PREFETCH_URL = None
+                    _STREAM_CACHE_COND.notify_all()
                 break
 
             try:
-                pf_kwargs: Dict[str, Any] = {"timeout": 35}
+                pf_kwargs: Dict[str, Any] = {"timeout": 35, "cancel_event": self.stop_event}
                 if self.browser_mode != "auto":
                     pf_kwargs["browser_mode"] = self.browser_mode
                 if self.audio_pref and self.audio_pref != "sub":
                     pf_kwargs["audio_pref"] = self.audio_pref
-                sniff_res = sniff_stream(target_url, **pf_kwargs)
-                if sniff_res and sniff_res.get('stream_url'):
+                try:
+                    sniff_res = sniff_stream(target_url, **pf_kwargs)
+                except TypeError:
+                    pf_kwargs.pop("cancel_event", None)
+                    sniff_res = sniff_stream(target_url, **pf_kwargs)
+                if sniff_res and sniff_res.get('stream_url') and not self.stop_event.is_set():
                     with _STREAM_CACHE_LOCK:
                         _STREAM_CACHE[target_url] = sniff_res
                         _STREAM_CACHE_COND.notify_all()
@@ -2501,6 +2735,10 @@ def _execute_stream_sniff(
     force_resniff: bool = False,
     browser_mode: str = "auto",
     audio_pref: str = "sub",
+    _hls_ffmpeg_fallback: bool = False,
+    _subtitle_fallback_attempted: bool = False,
+    _mkv_fallback_attempted: bool = False,
+    _fallback_depth: int = 0,
 ) -> Optional[dict]:
     """Helper to sniff streaming webpage and delegate to high-speed stream downloader."""
     if not is_sniffer_available():
@@ -2524,7 +2762,14 @@ def _execute_stream_sniff(
                     sniff_result = _STREAM_CACHE.pop(url, None)
                     _STREAM_CACHE_COND.notify_all()
                 elif _ACTIVE_PREFETCH_URL == url:
-                    _STREAM_CACHE_COND.wait(timeout=30.0)
+                    deadline = time.monotonic() + 30.0
+                    while _ACTIVE_PREFETCH_URL == url and url not in _STREAM_CACHE:
+                        if cancel_event and cancel_event.is_set():
+                            return None
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        _STREAM_CACHE_COND.wait(timeout=min(0.5, remaining))
                     sniff_result = _STREAM_CACHE.pop(url, None)
                     _STREAM_CACHE_COND.notify_all()
 
@@ -2658,6 +2903,11 @@ def _execute_stream_sniff(
                 _origin_page_url=url,
                 _resniff_attempted=force_resniff,
                 browser_mode=browser_mode,
+                _hls_ffmpeg_fallback=_hls_ffmpeg_fallback,
+                _subtitle_fallback_attempted=_subtitle_fallback_attempted,
+                _mkv_fallback_attempted=_mkv_fallback_attempted,
+                audio_pref=audio_pref,
+                _fallback_depth=_fallback_depth,
             )
         else:
             safe_print(f"⚠️  [Thread {thread_id}] Universal Sniffer could not find an active stream on this page.")
@@ -2687,6 +2937,9 @@ def _is_stream_manifest_url(url: str) -> bool:
     )
 
 
+_MAX_FALLBACK_DEPTH = 6
+
+
 def download_single_video(
     url: str,
     output_path: str,
@@ -2713,6 +2966,7 @@ def download_single_video(
     _mkv_fallback_attempted: bool = False,
     _curl_cffi_relay_attempted: bool = False,
     audio_pref: str = "sub",
+    _fallback_depth: int = 0,
 ) -> dict:
     """
     Download a single video, playlist, or channel from YouTube or any supported site.
@@ -2755,6 +3009,46 @@ def download_single_video(
             'cancelled': True,
             'message': f"🛑 [Thread {thread_id}] Cancelled by user."
         }
+
+    if _fallback_depth > _MAX_FALLBACK_DEPTH:
+        return {
+            'url': url,
+            'success': False,
+            'count': 0,
+            'message': f"❌ [Thread {thread_id}] Aborted fallback loop after {_MAX_FALLBACK_DEPTH} retries for '{url}'."
+        }
+
+    def _recurse_with(**overrides) -> dict:
+        params = {
+            'url': url,
+            'output_path': output_path,
+            'thread_id': thread_id,
+            'audio_only': audio_only,
+            'max_resolution': max_resolution,
+            'cookie_file': cookie_file,
+            'cookies_from_browser': cookies_from_browser,
+            'referer': referer,
+            'custom_headers': custom_headers,
+            'custom_title': custom_title,
+            '_auto_sniffed': _auto_sniffed,
+            'source_address': source_address,
+            'max_workers': max_workers,
+            'embed_subtitles': embed_subtitles,
+            'progress_callback': progress_callback,
+            'external_subtitles': external_subtitles,
+            'cancel_event': cancel_event,
+            '_origin_page_url': _origin_page_url,
+            '_resniff_attempted': _resniff_attempted,
+            'browser_mode': browser_mode,
+            '_hls_ffmpeg_fallback': _hls_ffmpeg_fallback,
+            '_subtitle_fallback_attempted': _subtitle_fallback_attempted,
+            '_mkv_fallback_attempted': _mkv_fallback_attempted,
+            '_curl_cffi_relay_attempted': _curl_cffi_relay_attempted,
+            'audio_pref': audio_pref,
+            '_fallback_depth': _fallback_depth + 1,
+        }
+        params.update(overrides)
+        return download_single_video(**params)
 
     output_path = sanitize_path(output_path)
     os.makedirs(output_path, exist_ok=True)
@@ -2885,6 +3179,11 @@ def download_single_video(
                 f"⏭️  [Thread {thread_id}] "
                 f"Episode '{safe_title}.{ext}' already downloaded. Skipping."
             )
+            with _STREAM_CACHE_LOCK:
+                _STREAM_CACHE.pop(url, None)
+                if _origin_page_url:
+                    _STREAM_CACHE.pop(_origin_page_url, None)
+                _STREAM_CACHE_COND.notify_all()
             return {
                 'url': url,
                 'success': True,
@@ -2972,6 +3271,15 @@ def download_single_video(
     # Apply curl_cffi TLS impersonation for ALL streams (including sniffed HLS/DASH) to prevent Cloudflare TLS blocks
     downloader_options.update(_get_impersonate_opts(cookies_from_browser))
 
+    ffmpeg_bin = _find_ffmpeg_binary()
+    if not ffmpeg_bin:
+        base_no_ext = os.path.splitext(video_file)[0]
+        for existing_sidecar in (f"{base_no_ext}.en.srt", f"{base_no_ext}.en.vtt"):
+            if os.path.isfile(existing_sidecar) and os.path.getsize(existing_sidecar) > 30:
+                return True
+    if ffmpeg_bin:
+        downloader_options['ffmpeg_location'] = os.path.dirname(ffmpeg_bin)
+
     if not audio_only:
         downloader_options['merge_output_format'] = 'mkv' if _mkv_fallback_attempted else 'mp4'
         if embed_subtitles:
@@ -2980,10 +3288,11 @@ def download_single_video(
                 downloader_options['writeautomaticsub'] = True
             downloader_options['subtitlesformat'] = 'srt/vtt/best'
             downloader_options['subtitleslangs'] = ['en', 'en-US', 'en-GB', 'en-orig', 'eng', 'en.*']
-            postprocessors.append({
-                'key': 'FFmpegEmbedSubtitle',
-                'already_have_subtitle': False
-            })
+            if ffmpeg_bin:
+                postprocessors.append({
+                    'key': 'FFmpegEmbedSubtitle',
+                    'already_have_subtitle': False
+                })
 
     if content_type == 'playlist':
         downloader_options['outtmpl'] = os.path.join(
@@ -3329,31 +3638,7 @@ def download_single_video(
                             safe_print(
                                 f"  {C_AMBER}🔄 [Thread {thread_id}] Native HLS missed fragments; retrying with FFmpeg HLS demuxer...{C_RESET}"
                             )
-                            return download_single_video(
-                                url=url,
-                                output_path=output_path,
-                                thread_id=thread_id,
-                                audio_only=audio_only,
-                                max_resolution=max_resolution,
-                                cookie_file=cookie_file,
-                                cookies_from_browser=cookies_from_browser,
-                                referer=referer,
-                                custom_headers=custom_headers,
-                                custom_title=custom_title,
-                                _auto_sniffed=_auto_sniffed,
-                                source_address=source_address,
-                                max_workers=max_workers,
-                                embed_subtitles=embed_subtitles,
-                                progress_callback=progress_callback,
-                                external_subtitles=external_subtitles,
-                                cancel_event=cancel_event,
-                                _origin_page_url=_origin_page_url,
-                                _resniff_attempted=_resniff_attempted,
-                                browser_mode=browser_mode,
-                                _hls_ffmpeg_fallback=True,
-                                _subtitle_fallback_attempted=_subtitle_fallback_attempted,
-                                _mkv_fallback_attempted=_mkv_fallback_attempted,
-                            )
+                            return _recurse_with(_hls_ffmpeg_fallback=True)
                         return {
                             'url': url,
                             'success': False,
@@ -3408,31 +3693,7 @@ def download_single_video(
                     f"\n⚠️  [Thread {thread_id}] Subtitle fetch/mux failed ({err_str[:120]}).\n"
                     f"🔄 Retrying download without subtitle embedding so the video succeeds..."
                 )
-                return download_single_video(
-                    url=url,
-                    output_path=output_path,
-                    thread_id=thread_id,
-                    audio_only=audio_only,
-                    max_resolution=max_resolution,
-                    cookie_file=cookie_file,
-                    cookies_from_browser=cookies_from_browser,
-                    referer=referer,
-                    custom_headers=custom_headers,
-                    custom_title=custom_title,
-                    _auto_sniffed=_auto_sniffed,
-                    source_address=source_address,
-                    max_workers=max_workers,
-                    embed_subtitles=False,
-                    progress_callback=progress_callback,
-                    external_subtitles=external_subtitles,
-                    cancel_event=cancel_event,
-                    _origin_page_url=_origin_page_url,
-                    _resniff_attempted=_resniff_attempted,
-                    browser_mode=browser_mode,
-                    _hls_ffmpeg_fallback=_hls_ffmpeg_fallback,
-                    _subtitle_fallback_attempted=True,
-                    _mkv_fallback_attempted=_mkv_fallback_attempted,
-                )
+                return _recurse_with(embed_subtitles=False, _subtitle_fallback_attempted=True)
 
             # Container mux fallback: if mp4 merge fails due to codec incompatibility, retry as mkv
             if not audio_only and not _mkv_fallback_attempted and any(
@@ -3440,31 +3701,7 @@ def download_single_video(
                 for needle in ("ffmpegmerger", "postprocessing", "could not write header", "codec not currently supported in container")
             ):
                 safe_print(f"\n⚠️  [Thread {thread_id}] MP4 mux failed ({err_str[:120]}). Retrying merge as MKV...")
-                return download_single_video(
-                    url=url,
-                    output_path=output_path,
-                    thread_id=thread_id,
-                    audio_only=audio_only,
-                    max_resolution=max_resolution,
-                    cookie_file=cookie_file,
-                    cookies_from_browser=cookies_from_browser,
-                    referer=referer,
-                    custom_headers=custom_headers,
-                    custom_title=custom_title,
-                    _auto_sniffed=_auto_sniffed,
-                    source_address=source_address,
-                    max_workers=max_workers,
-                    embed_subtitles=embed_subtitles,
-                    progress_callback=progress_callback,
-                    external_subtitles=external_subtitles,
-                    cancel_event=cancel_event,
-                    _origin_page_url=_origin_page_url,
-                    _resniff_attempted=_resniff_attempted,
-                    browser_mode=browser_mode,
-                    _hls_ffmpeg_fallback=_hls_ffmpeg_fallback,
-                    _subtitle_fallback_attempted=_subtitle_fallback_attempted,
-                    _mkv_fallback_attempted=True,
-                )
+                return _recurse_with(_mkv_fallback_attempted=True)
 
             # Browser cookie lock or DPAPI decryption errors (e.g. Brave/Chrome/Edge app-bound encryption or open lock on Windows)
             if cookies_from_browser and any(needle in err_str.lower() for needle in [
@@ -3475,31 +3712,7 @@ def download_single_video(
                     f"\n⚠️  [Thread {thread_id}] Could not extract cookies from {cookies_from_browser.capitalize()} browser (Windows DPAPI / App-Bound encryption or locked file).\n"
                     f"🔄 Retrying download automatically without browser cookies..."
                 )
-                return download_single_video(
-                    url=url,
-                    output_path=output_path,
-                    thread_id=thread_id,
-                    audio_only=audio_only,
-                    max_resolution=max_resolution,
-                    cookie_file=cookie_file,
-                    cookies_from_browser=None,
-                    referer=referer,
-                    custom_headers=custom_headers,
-                    custom_title=custom_title,
-                    _auto_sniffed=_auto_sniffed,
-                    source_address=source_address,
-                    max_workers=max_workers,
-                    embed_subtitles=embed_subtitles,
-                    progress_callback=progress_callback,
-                    external_subtitles=external_subtitles,
-                    cancel_event=cancel_event,
-                    _origin_page_url=_origin_page_url,
-                    _resniff_attempted=_resniff_attempted,
-                    browser_mode=browser_mode,
-                    _hls_ffmpeg_fallback=_hls_ffmpeg_fallback,
-                    _subtitle_fallback_attempted=_subtitle_fallback_attempted,
-                    _mkv_fallback_attempted=_mkv_fallback_attempted,
-                )
+                return _recurse_with(cookies_from_browser=None)
 
             domain = (urlparse(url).netloc or '').lower()
             is_native_platform = any(d in domain for d in [
@@ -3573,31 +3786,7 @@ def download_single_video(
                 for needle in ("did not get any data blocks", "fragment", "failed to parse", "invalid data", "empty")
             ):
                 safe_print(f"\n🔄 [Thread {thread_id}] Native HLS error ({err_str[:100]}). Retrying with FFmpeg HLS demuxer...")
-                return download_single_video(
-                    url=url,
-                    output_path=output_path,
-                    thread_id=thread_id,
-                    audio_only=audio_only,
-                    max_resolution=max_resolution,
-                    cookie_file=cookie_file,
-                    cookies_from_browser=cookies_from_browser,
-                    referer=referer,
-                    custom_headers=custom_headers,
-                    custom_title=custom_title,
-                    _auto_sniffed=True,
-                    source_address=source_address,
-                    max_workers=max_workers,
-                    embed_subtitles=embed_subtitles,
-                    progress_callback=progress_callback,
-                    external_subtitles=external_subtitles,
-                    cancel_event=cancel_event,
-                    _origin_page_url=_origin_page_url,
-                    _resniff_attempted=_resniff_attempted,
-                    browser_mode=browser_mode,
-                    _hls_ffmpeg_fallback=True,
-                    _subtitle_fallback_attempted=_subtitle_fallback_attempted,
-                    _mkv_fallback_attempted=_mkv_fallback_attempted,
-                )
+                return _recurse_with(_auto_sniffed=True, _hls_ffmpeg_fallback=True)
 
             is_cf_or_403 = (
                 "Cloudflare" in err_str
@@ -3608,60 +3797,10 @@ def download_single_video(
             if is_cf_or_403 and (_auto_sniffed or _is_stream_manifest_url(url)):
                 if _auto_sniffed and not source_address:
                     print(f"\n🔄 [Thread {thread_id}] HTTP 403/Cloudflare detected on streaming CDN. Retrying with IPv4 socket binding...")
-                    return download_single_video(
-                        url=url,
-                        output_path=output_path,
-                        thread_id=thread_id,
-                        audio_only=audio_only,
-                        max_resolution=max_resolution,
-                        cookie_file=cookie_file,
-                        cookies_from_browser=cookies_from_browser,
-                        referer=referer,
-                        custom_headers=custom_headers,
-                        custom_title=custom_title,
-                        _auto_sniffed=True,
-                        source_address='0.0.0.0',
-                        max_workers=max_workers,
-                        embed_subtitles=embed_subtitles,
-                        progress_callback=progress_callback,
-                        external_subtitles=external_subtitles,
-                        cancel_event=cancel_event,
-                        _origin_page_url=_origin_page_url,
-                        _resniff_attempted=_resniff_attempted,
-                        browser_mode=browser_mode,
-                        _hls_ffmpeg_fallback=_hls_ffmpeg_fallback,
-                        _subtitle_fallback_attempted=_subtitle_fallback_attempted,
-                        _mkv_fallback_attempted=_mkv_fallback_attempted,
-                        _curl_cffi_relay_attempted=_curl_cffi_relay_attempted,
-                    )
+                    return _recurse_with(_auto_sniffed=True, source_address='0.0.0.0')
                 if not _curl_cffi_relay_attempted and _is_stream_manifest_url(url) and _is_curl_cffi_available():
                     print(f"\n🔄 [Thread {thread_id}] HTTP 403/Cloudflare on HLS manifest. Routing stream through curl_cffi Chrome TLS relay...")
-                    return download_single_video(
-                        url=url,
-                        output_path=output_path,
-                        thread_id=thread_id,
-                        audio_only=audio_only,
-                        max_resolution=max_resolution,
-                        cookie_file=cookie_file,
-                        cookies_from_browser=cookies_from_browser,
-                        referer=referer,
-                        custom_headers=custom_headers,
-                        custom_title=custom_title,
-                        _auto_sniffed=_auto_sniffed,
-                        source_address=source_address,
-                        max_workers=max_workers,
-                        embed_subtitles=embed_subtitles,
-                        progress_callback=progress_callback,
-                        external_subtitles=external_subtitles,
-                        cancel_event=cancel_event,
-                        _origin_page_url=_origin_page_url,
-                        _resniff_attempted=_resniff_attempted,
-                        browser_mode=browser_mode,
-                        _hls_ffmpeg_fallback=_hls_ffmpeg_fallback,
-                        _subtitle_fallback_attempted=_subtitle_fallback_attempted,
-                        _mkv_fallback_attempted=_mkv_fallback_attempted,
-                        _curl_cffi_relay_attempted=True,
-                    )
+                    return _recurse_with(_curl_cffi_relay_attempted=True)
                 if _auto_sniffed and _origin_page_url and not _resniff_attempted and is_sniffer_available():
                     print(f"\n🔄 [Thread {thread_id}] Stream token/session expired or blocked. Re-sniffing fresh stream URL...")
                     resniffed = _execute_stream_sniff(
@@ -3683,6 +3822,10 @@ def download_single_video(
                         force_resniff=True,
                         browser_mode=browser_mode,
                         audio_pref=audio_pref,
+                        _hls_ffmpeg_fallback=_hls_ffmpeg_fallback,
+                        _subtitle_fallback_attempted=_subtitle_fallback_attempted,
+                        _mkv_fallback_attempted=_mkv_fallback_attempted,
+                        _fallback_depth=_fallback_depth + 1,
                     )
                     if resniffed is not None:
                         return resniffed
@@ -4257,6 +4400,55 @@ download_youtube_content = download_content
 DEFAULT_REPO_URL = "https://github.com/Abhishek-Gali/UVDownloader"
 
 
+def ensure_ffmpeg_installed() -> bool:
+    """
+    Check if FFmpeg & FFprobe are available (on PATH or in WinGet/local dirs).
+    On Windows, automatically installs FFmpeg via winget if missing.
+    """
+    import shutil
+    import subprocess
+
+    ffmpeg_bin = _find_ffmpeg_binary()
+    ffprobe_bin = _find_ffprobe_binary()
+    if ffmpeg_bin and ffprobe_bin:
+        print(f"🎬 FFmpeg ready: {ffmpeg_bin}")
+        return True
+
+    if os.name != 'nt':
+        print("⚠️  FFmpeg not found. Install FFmpeg with your package manager to enable soft subtitle embedding.")
+        return False
+
+    winget_bin = shutil.which("winget")
+    if not winget_bin or "winget" not in os.path.basename(winget_bin).lower():
+        print("⚠️  FFmpeg not found and 'winget' is unavailable. Install FFmpeg manually to enable MP4 subtitle muxing.")
+        return False
+
+    print("🎬 FFmpeg not found. Installing FFmpeg via winget...")
+    for pkg_id in ("yt-dlp.FFmpeg", "Gyan.FFmpeg"):
+        try:
+            res = subprocess.run(
+                [
+                    winget_bin, "install", "--id", pkg_id, "-e",
+                    "--accept-package-agreements", "--accept-source-agreements",
+                ],
+                stdin=subprocess.DEVNULL,
+                timeout=300,
+                check=False,
+            )
+            if res.returncode == 0 or (_find_ffmpeg_binary() and _find_ffprobe_binary()):
+                installed_bin = _find_ffmpeg_binary()
+                if installed_bin:
+                    print(f"✅ FFmpeg installed successfully: {installed_bin}")
+                else:
+                    print("✅ FFmpeg installed via winget! (Restart terminal if PATH hasn't refreshed.)")
+                return True
+        except Exception as exc:
+            print(f"⚠️  winget install {pkg_id} failed: {exc}")
+
+    print("⚠️  Could not install FFmpeg automatically via winget. Subtitles will be saved as external .srt files.")
+    return False
+
+
 def self_update(repo_url: str = DEFAULT_REPO_URL) -> bool:
     """
     Update Universal Video Downloader in-place from GitHub without deleting/re-cloning.
@@ -4299,6 +4491,7 @@ def self_update(repo_url: str = DEFAULT_REPO_URL) -> bool:
             behind_count = int((count_res.stdout or "0").strip() or "0")
             if behind_count == 0:
                 print("✅ Already on the latest version!")
+                ensure_ffmpeg_installed()
                 return True
 
             print(f"📥 Found {behind_count} new commit(s). Pulling latest changes...")
@@ -4330,6 +4523,7 @@ def self_update(repo_url: str = DEFAULT_REPO_URL) -> bool:
                     cwd=app_dir,
                     timeout=120,
                 )
+            ensure_ffmpeg_installed()
             print("✅ Successfully updated to the latest version!")
             return True
         except Exception as exc:
@@ -4381,6 +4575,7 @@ def self_update(repo_url: str = DEFAULT_REPO_URL) -> bool:
                 cwd=app_dir,
                 timeout=120,
             )
+        ensure_ffmpeg_installed()
         print("✅ Successfully updated to the latest version!")
         return True
     except Exception as exc:
@@ -4391,6 +4586,8 @@ def self_update(repo_url: str = DEFAULT_REPO_URL) -> bool:
 
 
 if __name__ == "__main__":
+
+    disable_windows_quick_edit()
 
     if len(sys.argv) > 1 and sys.argv[1].lower() in ('--update', '-u', 'update'):
         ok = self_update()

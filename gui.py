@@ -227,8 +227,11 @@ class StreamEmitter(QObject):
 class ConsoleRedirector:
     """Redirects stdout/stderr to both native terminal (if present) and GUI console."""
     def __init__(self, original_stream, emitter: StreamEmitter):
+        while isinstance(original_stream, ConsoleRedirector):
+            original_stream = original_stream.original_stream
         self.original_stream = original_stream
         self.emitter = emitter
+        self._tls = threading.local()
 
     def isatty(self):
         if self.original_stream and hasattr(self.original_stream, 'isatty'):
@@ -236,14 +239,23 @@ class ConsoleRedirector:
         return False
 
     def write(self, text: str):
-        if self.original_stream:
-            try:
-                self.original_stream.write(text)
-                self.original_stream.flush()
-            except Exception:
-                pass
-        if text:
-            self.emitter.text_written.emit(text)
+        if getattr(self._tls, 'in_write', False):
+            return
+        self._tls.in_write = True
+        try:
+            if self.original_stream:
+                try:
+                    self.original_stream.write(text)
+                    self.original_stream.flush()
+                except Exception:
+                    pass
+            if text:
+                try:
+                    self.emitter.text_written.emit(text)
+                except Exception:
+                    pass
+        finally:
+            self._tls.in_write = False
 
     def flush(self):
         if self.original_stream:
@@ -310,9 +322,14 @@ class UrlMetadataThread(QThread):
         self.cookies_from_browser = cookies_from_browser
         self.referer = referer
         self.check_series = check_series
+        self.cancel_event = threading.Event()
+
+    def requestInterruption(self):
+        self.cancel_event.set()
+        super().requestInterruption()
 
     def run(self):
-        if self.isInterruptionRequested():
+        if self.isInterruptionRequested() or self.cancel_event.is_set():
             return
         try:
             cookie_opts = {}
@@ -325,7 +342,7 @@ class UrlMetadataThread(QThread):
             meta_fn = getattr(download, "identify_url_metadata", None)
             if callable(meta_fn):
                 meta = meta_fn(self.url, cookie_opts=cookie_opts or None, extra_opts=extra_opts)
-                if self.isInterruptionRequested():
+                if self.isInterruptionRequested() or self.cancel_event.is_set():
                     return
                 if isinstance(meta, dict) and meta.get("success"):
                     payload = dict(meta)
@@ -333,16 +350,19 @@ class UrlMetadataThread(QThread):
                     self.metadata_ready.emit(self.request_id, payload)
             else:
                 content_type, info = download.get_url_info(self.url, cookie_opts or None, extra_opts)
-                if self.isInterruptionRequested():
+                if self.isInterruptionRequested() or self.cancel_event.is_set():
                     return
                 if isinstance(info, dict) and info:
                     payload = dict(info)
                     payload.setdefault("_resolved_content_type", content_type)
                     self.metadata_ready.emit(self.request_id, payload)
 
-            if self.check_series and detect_series_from_page and not self.isInterruptionRequested():
-                pat = detect_series_from_page(self.url)
-                if pat and not self.isInterruptionRequested():
+            if self.check_series and detect_series_from_page and not self.isInterruptionRequested() and not self.cancel_event.is_set():
+                try:
+                    pat = detect_series_from_page(self.url, cancel_event=self.cancel_event)
+                except TypeError:
+                    pat = detect_series_from_page(self.url)
+                if pat and not self.isInterruptionRequested() and not self.cancel_event.is_set():
                     self.series_detected.emit(self.request_id, pat)
         except Exception:
             pass
@@ -356,17 +376,28 @@ class SeriesProbeThread(QThread):
     def __init__(self, pattern):
         super().__init__()
         self.pattern = pattern
+        self.cancel_event = threading.Event()
+
+    def requestInterruption(self):
+        self.cancel_event.set()
+        super().requestInterruption()
 
     def run(self):
-        if not self.pattern or self.isInterruptionRequested():
+        if not self.pattern or self.isInterruptionRequested() or self.cancel_event.is_set():
             return
         self.probe_status.emit(f"Probing episodes & seasons for '{self.pattern.series_title}'...")
         try:
             from series_detector import probe_all_seasons
-            multi = probe_all_seasons(self.pattern)
+            try:
+                multi = probe_all_seasons(self.pattern, cancel_event=self.cancel_event)
+            except TypeError:
+                multi = probe_all_seasons(self.pattern)
         except Exception:
             try:
-                min_ep, max_ep = probe_series_range(self.pattern)
+                try:
+                    min_ep, max_ep = probe_series_range(self.pattern, cancel_event=self.cancel_event)
+                except TypeError:
+                    min_ep, max_ep = probe_series_range(self.pattern)
             except Exception:
                 min_ep, max_ep = 1, self.pattern.current_episode
             from series_detector import SeasonInfo, MultiSeasonSeries
@@ -384,7 +415,7 @@ class SeriesProbeThread(QThread):
                 seasons=[s_info]
             )
 
-        if self.isInterruptionRequested():
+        if self.isInterruptionRequested() or self.cancel_event.is_set():
             return
 
         # Scrape anime / series poster if possible and not already discovered
@@ -393,7 +424,11 @@ class SeriesProbeThread(QThread):
             if not getattr(multi, 'poster_url', None):
                 from series_detector import fetch_page_html
                 import html as html_lib
-                page_html = fetch_page_html(self.pattern.format_url(self.pattern.current_episode))
+                ep_url = self.pattern.format_url(self.pattern.current_episode)
+                try:
+                    page_html = fetch_page_html(ep_url, cancel_event=self.cancel_event)
+                except TypeError:
+                    page_html = fetch_page_html(ep_url)
             if page_html:
                 poster_url = None
                 m_film = re.search(r'<img[^>]+class=[\'"][^\'"]*film-poster-img[^\'"]*[\'"][^>]+(?:data-src|src)=[\'"]([^\'"]+)[\'"]', page_html, re.I)
@@ -460,6 +495,11 @@ class DownloadWorkerThread(QThread):
     def cancel(self):
         self._is_cancelled = True
         self.cancel_event.set()
+        try:
+            with download._STREAM_CACHE_LOCK:
+                download._STREAM_CACHE_COND.notify_all()
+        except Exception:
+            pass
 
     def run(self):
         from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -646,7 +686,12 @@ class EnvCheckThread(QThread):
     env_ready = pyqtSignal(dict)
 
     def run(self):
-        has_ffmpeg = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
+        find_ffmpeg = getattr(download, "_find_ffmpeg_binary", None)
+        find_ffprobe = getattr(download, "_find_ffprobe_binary", None)
+        has_ffmpeg = bool(
+            (find_ffmpeg() if callable(find_ffmpeg) else shutil.which("ffmpeg"))
+            and (find_ffprobe() if callable(find_ffprobe) else shutil.which("ffprobe"))
+        )
         has_deno = bool(shutil.which("deno"))
         try:
             from stream_sniffer import is_sniffer_available
@@ -3235,6 +3280,10 @@ def _ensure_windows_console():
 
 
 def main():
+    try:
+        download.disable_windows_quick_edit()
+    except Exception:
+        pass
     cli_mode = (
         len(sys.argv) > 1 and (
             any(arg in sys.argv for arg in ('--cli', '-c', '--help', '-h', '--list-formats'))

@@ -8,8 +8,12 @@ import os
 import sys
 import time
 import shutil
+import threading
 import subprocess
 from typing import Dict, List, Optional, Tuple
+
+# Shared process-wide semaphore serializing headless/visible Playwright browser launches
+_BROWSER_SEMAPHORE = threading.Semaphore(1)
 
 BROWSER_CATALOG: List[Tuple[str, str]] = [
     ("chrome", "Google Chrome"),

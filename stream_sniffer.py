@@ -12,8 +12,11 @@ import base64
 import threading
 from typing import Optional, Dict, Any, List, Tuple
 
-# Limit concurrent headless browser instances to 1 to eliminate RAM exhaustion, CPU contention, and Cloudflare concurrency flags
-_SNIFFER_SEMAPHORE = threading.Semaphore(1)
+# Limit concurrent browser instances to 1 to eliminate RAM exhaustion, CPU contention, and Cloudflare concurrency flags
+try:
+    from browser_launcher import _BROWSER_SEMAPHORE as _SNIFFER_SEMAPHORE
+except Exception:
+    _SNIFFER_SEMAPHORE = threading.Semaphore(1)
 
 
 def get_token_ip_version(stream_url: str) -> Optional[int]:
@@ -913,7 +916,16 @@ def sniff_stream(
     page_title = resolved_title
     cloudflare_challenge_seen = False
 
-    _SNIFFER_SEMAPHORE.acquire()
+    acquired = False
+    sem_deadline = time.monotonic() + max(30.0, float(timeout))
+    while time.monotonic() < sem_deadline:
+        if cancel_event and cancel_event.is_set():
+            return None
+        if _SNIFFER_SEMAPHORE.acquire(timeout=0.5):
+            acquired = True
+            break
+    if not acquired:
+        return None
     try:
         with sync_playwright() as p:
             channel = _find_browser_channel()
