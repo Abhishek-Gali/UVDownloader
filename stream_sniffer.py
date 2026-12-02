@@ -928,14 +928,19 @@ def sniff_stream(
                 browser = p.chromium.launch(**launch_kwargs)
 
             try:
-                # Omit hardcoded Chrome/124 UA so native Sec-Ch-Ua / TLS fingerprint matches
-                context = browser.new_context(
-                    viewport={"width": 1280, "height": 720},
-                    bypass_csp=True,
-                    ignore_https_errors=True,
-                )
+                # Omit hardcoded Chrome/124 UA unless user supplied one via custom_headers
+                ctx_kwargs: Dict[str, Any] = {
+                    "viewport": {"width": 1280, "height": 720},
+                    "bypass_csp": True,
+                    "ignore_https_errors": True,
+                }
+                if custom_headers:
+                    ua_hdr = next((v for k, v in custom_headers.items() if k.lower() == "user-agent" and v), None)
+                    if ua_hdr:
+                        ctx_kwargs["user_agent"] = ua_hdr
+                context = browser.new_context(**ctx_kwargs)
 
-                # Pre-seed all cached clearance cookies across known domains
+                # Pre-seed all cached clearance cookies across known domains & user-supplied Cookie header
                 try:
                     import series_detector
                     series_detector._load_domain_cookies()
@@ -951,6 +956,16 @@ def sniff_stream(
                             for k, v in cks.items():
                                 if k and v:
                                     pw_cookies.append({"name": k, "value": str(v), "domain": dom, "path": "/"})
+                    if custom_headers:
+                        ck_hdr = next((v for k, v in custom_headers.items() if k.lower() == "cookie" and v), None)
+                        nav_dom = (urlparse(nav_url).netloc or urlparse(page_url).netloc or "").split(":")[0].lower()
+                        if ck_hdr and nav_dom:
+                            for part in str(ck_hdr).split(";"):
+                                part = part.strip()
+                                if "=" in part:
+                                    ck_n, ck_v = part.split("=", 1)
+                                    if ck_n.strip():
+                                        pw_cookies.append({"name": ck_n.strip(), "value": ck_v.strip(), "domain": nav_dom, "path": "/"})
                     if cookie_file and os.path.isfile(cookie_file):
                         try:
                             from http.cookiejar import MozillaCookieJar
@@ -967,15 +982,25 @@ def sniff_stream(
                 except Exception:
                     pass
 
-                # Mask webdriver and prevent anti-devtool scripts from terminating playback
+                # Mask webdriver and prevent anti-devtool / self-close scripts from terminating playback
                 context.add_init_script("""
                     Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
                     window.chrome = window.chrome || { runtime: {} };
                     window.disableDevtool = { isRunning: false, stop: () => {}, disable: () => {} };
                     window.DisableDevtool = function() {};
+                    window.close = () => {};
                 """)
 
                 page = context.new_page()
+
+                def _safe_wait(ms: int) -> bool:
+                    try:
+                        if page.is_closed():
+                            return False
+                        page.wait_for_timeout(ms)
+                        return True
+                    except Exception:
+                        return False
 
                 # Abort aggressive anti-devtool blockers that terminate DOM on automation detection
                 page.route("**/*disable-devtool*", lambda route: route.abort())
@@ -1149,7 +1174,7 @@ def sniff_stream(
 
                 nav_ok = False
                 for goto_attempt in range(3):
-                    if cancel_event and cancel_event.is_set():
+                    if (cancel_event and cancel_event.is_set()) or page.is_closed():
                         break
                     try:
                         goto_kwargs = {"timeout": timeout * 1000, "wait_until": "domcontentloaded"}
@@ -1161,7 +1186,8 @@ def sniff_stream(
                             break
                     except Exception:
                         pass
-                    page.wait_for_timeout(1000)
+                    if not _safe_wait(1000):
+                        break
                 if not nav_ok and not captured_streams:
                     return None
 
@@ -1197,7 +1223,7 @@ def sniff_stream(
                             btn = page.locator(sel).first
                             if btn.is_visible(timeout=800) and btn.is_enabled(timeout=800):
                                 btn.click(force=True, timeout=800)
-                                page.wait_for_timeout(500)
+                                _safe_wait(500)
                                 clicked = True
                                 break
                     except Exception:
@@ -1206,10 +1232,11 @@ def sniff_stream(
 
                 # Handle multi-step interstitials (e.g. Cineb 2-step quick checks)
                 for _ in range(5):
-                    if cancel_event and cancel_event.is_set():
+                    if (cancel_event and cancel_event.is_set()) or page.is_closed():
                         break
                     if not click_interstitials():
-                        page.wait_for_timeout(300)
+                        if not _safe_wait(300):
+                            break
                         if not click_interstitials():
                             break
 
@@ -1376,7 +1403,7 @@ def sniff_stream(
 
                 priority2_seen_at: Optional[float] = None
                 while time.time() - start_time < timeout:
-                    if cancel_event and cancel_event.is_set():
+                    if (cancel_event and cancel_event.is_set()) or page.is_closed():
                         break
 
                     has_master = any(s["priority"] <= 1 for s in captured_streams)
@@ -1386,9 +1413,8 @@ def sniff_stream(
                         if captured_subtitles:
                             break
                         for _ in range(4):
-                            if cancel_event and cancel_event.is_set():
+                            if (cancel_event and cancel_event.is_set()) or not _safe_wait(500):
                                 break
-                            page.wait_for_timeout(500)
                             if captured_subtitles:
                                 break
                         break
@@ -1489,7 +1515,8 @@ def sniff_stream(
                             except Exception:
                                 pass
 
-                    page.wait_for_timeout(500)
+                    if not _safe_wait(500):
+                        break
 
                 # Final sweep across all frames for late subtitles or embedded stream configs
                 if not (cancel_event and cancel_event.is_set()):
