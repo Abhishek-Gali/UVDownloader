@@ -502,6 +502,20 @@ def _sanitize_captured_headers(raw_headers: Optional[Dict[str, str]], referer: O
     return cleaned
 
 
+def _apply_audio_pref_to_title(title: str, audio_pref: str, resolved_ref: str = "") -> str:
+    """Update misleading SUB labels in scraped page titles when a DUB stream is resolved."""
+    if not title:
+        return title
+    is_dub = (audio_pref or "").lower() == "dub" or bool(re.search(r'(?:/dub\b|category=dub\b)', resolved_ref or "", re.I))
+    if not is_dub:
+        return title
+    if re.search(r'\bEnglish\s+SUB\b', title, re.I):
+        return re.sub(r'\bEnglish\s+SUB\b', 'English DUB', title, flags=re.I)
+    if re.search(r'\bSUB\b', title, re.I):
+        return re.sub(r'\bSUB\b', 'DUB', title, flags=re.I)
+    return title
+
+
 def _resolve_otakuthemes_servers(
     html_text: str,
     page_url: str,
@@ -816,10 +830,11 @@ def _http_sniff_stream(
 
     found_streams.sort(key=lambda s: s["priority"])
     chosen = found_streams[0]
+    eff_ref = chosen.get("referer") or page_url
     return {
         "stream_url": chosen["url"],
-        "title": extracted_title,
-        "referer": chosen.get("referer") or page_url,
+        "title": _apply_audio_pref_to_title(extracted_title, audio_pref, eff_ref),
+        "referer": eff_ref,
         "headers": chosen.get("headers") or {},
         "cookies": captured_cookies,
         "ip_version": get_token_ip_version(chosen["url"]),
@@ -1608,7 +1623,7 @@ def sniff_stream(
 
     return {
         "stream_url": stream_url,
-        "title": page_title,
+        "title": _apply_audio_pref_to_title(page_title, audio_pref, eff_ref),
         "referer": eff_ref,
         "headers": eff_hdrs,
         "cookies": all_cookies,

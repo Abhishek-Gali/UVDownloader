@@ -1481,7 +1481,8 @@ def probe_available_video_qualities(
     cookies_from_browser: Optional[str] = None,
     referer: Optional[str] = None,
     custom_headers: Optional[Dict[str, str]] = None,
-    timeout: float = 12.0
+    timeout: float = 12.0,
+    audio_pref: str = "sub",
 ) -> List[Dict[str, Any]]:
     """
     Probe the video URL with yt-dlp (and universal headless browser sniffer if needed)
@@ -1601,6 +1602,8 @@ def probe_available_video_qualities(
                     sniff_kwargs["referer"] = referer
                 if custom_headers:
                     sniff_kwargs["custom_headers"] = custom_headers
+                if audio_pref and audio_pref != "sub":
+                    sniff_kwargs["audio_pref"] = audio_pref
                 sniffed = sniff_stream(clean_url, **sniff_kwargs)
                 if sniffed and sniffed.get('stream_url'):
                     with _STREAM_CACHE_LOCK:
@@ -1661,6 +1664,8 @@ def probe_available_video_qualities(
                             sniff_kwargs["referer"] = referer
                         if custom_headers:
                             sniff_kwargs["custom_headers"] = custom_headers
+                        if audio_pref and audio_pref != "sub":
+                            sniff_kwargs["audio_pref"] = audio_pref
                         sniffed = sniff_stream(clean_url, **sniff_kwargs)
                         if sniffed and sniffed.get('stream_url'):
                             with _STREAM_CACHE_LOCK:
@@ -4653,7 +4658,8 @@ if __name__ == "__main__":
             available_qualities = probe_available_video_qualities(
                 sample_target,
                 referer=referer_input,
-                custom_headers=custom_headers
+                custom_headers=custom_headers,
+                audio_pref=audio_pref,
             )
 
             if available_qualities:
