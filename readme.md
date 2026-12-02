@@ -266,30 +266,3 @@ python download.py --list-formats
 Number of concurrent downloads (1-5, default=3): 5
 ```
 
-## 👨‍🍳 Who made this?
-
-[![Pierre-Henry Soria](https://s.gravatar.com/avatar/a210fe61253c43c869d71eaed0e90149?s=200)](https://PH7.me 'Pierre-Henry Soria personal website')
-
-**[Pierre-Henry Soria](https://ph7.me)** — sr software AI engineer, extremely passionate about everything related to automation, content creation, and building simple yet efficient tools that save time 🚀
-
-☕️ **[Buy me a coffee](https://ko-fi.com/phenry)** if this saved you some time!
-
-[![@phenrysay][x-icon]](https://x.com/phenrysay "Follow Me on X") [![pH-7][github-icon]](https://github.com/pH-7 "Follow Me on GitHub") [![YouTube Tech Videos][youtube-icon]](https://www.youtube.com/@pH7Programming "My YouTube Tech Channel") [![BlueSky][bsky-icon]](https://bsky.app/profile/ph7.me "Follow Me on BlueSky")
-
-## 🤝 Contributing
-
-Fork the repo and submit a pull request.
-
-## ⚖️ License
-
-[MIT License](https://opensource.org/licenses/MIT)
-
-## ⚠️ Disclaimer
-
-This script is for educational purposes only. Before using this script, please **ensure you have the right to download the content and that you comply with YouTube's terms of service**.
-
-<!-- GitHub's Markdown reference links -->
-[x-icon]: https://img.shields.io/badge/x-000000?style=for-the-badge&logo=x
-[bsky-icon]: https://img.shields.io/badge/BlueSky-00A8E8?style=for-the-badge&logo=bluesky&logoColor=white
-[github-icon]: https://img.shields.io/badge/GitHub-100000?style=for-the-badge&logo=github&logoColor=white
-[youtube-icon]: https://img.shields.io/badge/YouTube-FF0000?style=for-the-badge&logo=youtube&logoColor=white
