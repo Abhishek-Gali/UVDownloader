@@ -1806,7 +1806,7 @@ def sniff_stream(
                         try:
                             raw_t = page.title()
                             raw_l = raw_t.lower()
-                            if any(cf in raw_l for cf in ("just a moment", "attention required", "verify you are human")):
+                            if any(cf in raw_l for cf in ("just a moment", "attention required", "verify you are human", "quick check")):
                                 cloudflare_challenge_seen = True
                             curr_title = clean_page_title(raw_t)
                             if curr_title and curr_title.lower() not in ("quick check", "just a moment...", "just a moment", "attention required", ""):

@@ -648,7 +648,7 @@ DEFAULT_CONCURRENT_WORKERS = 3
 DEFAULT_CONCURRENT_FRAGMENTS = 16
 
 _known_sniff_domains: set = {
-    'flixhub.cyou', 'flixhq.to', 'aniwatchtv.to', 'hianime.to',
+    'flixhub.cyou', 'flixhq.to', 'aniwatchtv.to', 'hianime.to', 'hianime.dk', 'hianime.sx', 'hianime.nz', 'kaido.to',
     'cineb.rs', 'cineb.net', 'cineb.sx', 'sflix.to', 'solarmovie.pe',
     '2kmovie.art', '2kmovie.cc', '2kmovies.cc', '2kmovies.to', '2kmovie.to',
     'netout.pages.dev', 'vidout.pages.dev'
@@ -3226,6 +3226,10 @@ def _execute_stream_sniff(
                             sniffed_title = f"{ep_pattern.series_title} - Episode {ep_num}"
                 except Exception:
                     pass
+            if not sniffed_title:
+                p_orig = urlparse(url)
+                slug = (p_orig.path or '').strip('/').split('/')[-1] or (p_orig.netloc or 'stream')
+                sniffed_title = f"{slug}_{thread_id}" if thread_id else slug
             sniffed_referer = referer or sniff_result.get('referer')
             if not cookie_file and sniff_result.get('cookies'):
                 sniff_cookie_file = _export_sniffer_cookies_to_file(sniff_result['cookies'])
@@ -4516,12 +4520,14 @@ def download_content(
     else:
         active_progress_cb = progress_callback
 
-    first_u = urls[0][0] if isinstance(urls[0], tuple) else urls[0]
-    first_domain = (urlparse(first_u).netloc or '').split(':')[0].lower()
-    is_native_batch = any(d in first_domain for d in [
+    _native_domains = (
         'youtube.com', 'youtu.be', 'vimeo.com', 'twitch.tv',
         'twitter.com', 'x.com', 'tiktok.com', 'instagram.com', 'soundcloud.com'
-    ])
+    )
+    is_native_batch = all(
+        any(d in ((urlparse(u).netloc or '').split(':')[0].lower()) for d in _native_domains)
+        for u in raw_urls
+    )
     effective_workers = max_workers
     if len(urls) > 3 and not is_native_batch and max_workers > 2:
         effective_workers = 2
