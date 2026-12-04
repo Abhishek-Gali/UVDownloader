@@ -2271,11 +2271,13 @@ def _find_ffprobe_binary() -> Optional[str]:
 
 def _vtt_to_srt(vtt_text: str) -> str:
     """Convert WebVTT subtitle text to standard SubRip (.srt) format."""
+    import html as html_lib
+
     text = vtt_text.lstrip('\ufeff').replace('\r\n', '\n').replace('\r', '\n')
     blocks = re.split(r'\n{2,}', text)
     srt_cues = []
     cue_ts_re = re.compile(
-        r'^(?:(\d{1,2}):)?(\d{2}):(\d{2})[.,](\d{3})\s*-->\s*(?:(\d{1,2}):)?(\d{2}):(\d{2})[.,](\d{3})'
+        r'^(?:(\d{1,2}):)?(\d{1,2}):(\d{2})[.,](\d{3})\s*-->\s*(?:(\d{1,2}):)?(\d{1,2}):(\d{2})[.,](\d{3})'
     )
 
     def _fmt_ts(h, m, s, ms):
@@ -2283,6 +2285,8 @@ def _vtt_to_srt(vtt_text: str) -> str:
         return f"{hh:02d}:{int(m):02d}:{int(s):02d},{ms}"
 
     idx = 1
+    prev_payload_key = None
+    prev_ts_key = None
     for block in blocks:
         lines = [ln for ln in block.split('\n') if ln.strip() != '']
         if not lines:
@@ -2304,14 +2308,40 @@ def _vtt_to_srt(vtt_text: str) -> str:
             continue
         start_ts = _fmt_ts(m.group(1), m.group(2), m.group(3), m.group(4))
         end_ts = _fmt_ts(m.group(5), m.group(6), m.group(7), m.group(8))
-        payload = [re.sub(r'<[^>]+>', '', ln).strip() for ln in lines[ts_line_idx + 1:]]
+        payload = [html_lib.unescape(re.sub(r'<[^>]+>', '', ln)).strip() for ln in lines[ts_line_idx + 1:]]
         payload = [ln for ln in payload if ln]
         if not payload:
             continue
-        srt_cues.append(f"{idx}\n{start_ts} --> {end_ts}\n" + "\n".join(payload))
+
+        payload_key = "\n".join(payload)
+        ts_key = (start_ts, end_ts)
+        if payload_key == prev_payload_key and ts_key == prev_ts_key:
+            continue
+        prev_payload_key = payload_key
+        prev_ts_key = ts_key
+
+        srt_cues.append(f"{idx}\n{start_ts} --> {end_ts}\n" + payload_key)
         idx += 1
 
     return "\n\n".join(srt_cues) + ("\n" if srt_cues else "")
+
+
+def _is_thumbnail_vtt_content(text: str) -> bool:
+    """Return True if subtitle text is actually a storyboard/thumbnail sprite VTT."""
+    if not text:
+        return False
+    cue_lines = [
+        ln.strip() for ln in text.splitlines()
+        if ln.strip() and '-->' not in ln and not ln.strip().upper().startswith(('WEBVTT', 'NOTE', 'STYLE', 'REGION'))
+    ]
+    if not cue_lines:
+        return False
+    sample = cue_lines[:8]
+    img_hits = sum(
+        1 for ln in sample
+        if '#xywh=' in ln.lower() or re.search(r'\.(?:jpg|jpeg|png|webp)(?:[?#]|$)', ln, re.I)
+    )
+    return img_hits >= max(1, len(sample) // 2) and img_hits == len(sample)
 
 
 def _safe_replace_file(src: str, dst: str, retries: int = 8, delay: float = 0.5) -> None:
@@ -2370,30 +2400,158 @@ def has_subtitle_stream(video_path: str) -> bool:
 
 
 def _find_sidecar_subtitles(video_file: str) -> List[Dict[str, Any]]:
-    """Find any sidecar subtitle files (.vtt, .srt, .ass) next to video_file."""
+    """Find any sidecar subtitle files (.vtt, .srt, .ass, .ssa) next to video_file or in Subs/Subtitles subfolders."""
     if not video_file or not os.path.isfile(video_file):
         return []
     parent = os.path.dirname(video_file)
     stem = os.path.splitext(os.path.basename(video_file))[0]
+    stem_low = stem.lower()
+    sub_exts = ('.vtt', '.srt', '.ass', '.ssa')
+    lang_labels = {
+        'en': 'English', 'eng': 'English',
+        'id': 'Indonesian', 'ind': 'Indonesian',
+        'es': 'Spanish', 'spa': 'Spanish',
+        'fr': 'French', 'fra': 'French',
+        'de': 'German', 'ger': 'German',
+        'it': 'Italian', 'ita': 'Italian',
+        'pt': 'Portuguese', 'por': 'Portuguese',
+        'ar': 'Arabic', 'ara': 'Arabic',
+        'ru': 'Russian', 'rus': 'Russian',
+        'ja': 'Japanese', 'jpn': 'Japanese',
+        'ko': 'Korean', 'kor': 'Korean',
+        'zh': 'Chinese', 'chi': 'Chinese', 'zho': 'Chinese',
+    }
+    search_dirs = [parent]
+    seen_dirs = {os.path.normcase(os.path.abspath(parent))}
+    for sub_dir_name in ('Subs', 'Subtitles'):
+        cand_dir = os.path.join(parent, sub_dir_name)
+        norm_dir = os.path.normcase(os.path.abspath(cand_dir))
+        if os.path.isdir(cand_dir) and norm_dir not in seen_dirs:
+            seen_dirs.add(norm_dir)
+            search_dirs.append(cand_dir)
+
     tracks: List[Dict[str, Any]] = []
-    try:
-        for fname in os.listdir(parent):
-            lower = fname.lower()
-            if not lower.endswith(('.vtt', '.srt', '.ass')):
-                continue
-            if not fname.startswith(stem):
-                continue
-            full_path = os.path.join(parent, fname)
-            if not os.path.isfile(full_path):
-                continue
-            # Extract language hint from suffix like stem.en.vtt or stem.en-US.srt
-            suffix = fname[len(stem):]
-            parts = [p for p in suffix.split('.') if p and p.lower() not in ('vtt', 'srt', 'ass')]
-            lang = parts[-1] if parts else 'en'
-            tracks.append({'url': full_path, 'lang': lang, 'label': lang})
-    except Exception:
-        pass
+    seen_paths: set = set()
+    for s_dir in search_dirs:
+        try:
+            for fname in os.listdir(s_dir):
+                lower = fname.lower()
+                if not lower.endswith(sub_exts):
+                    continue
+                if any(tok in lower for tok in ('thumbnail', 'sprite', 'storyboard', 'preview')):
+                    continue
+                base_no_ext = os.path.splitext(lower)[0]
+                is_direct_match = (
+                    base_no_ext == stem_low
+                    or lower.startswith(stem_low + '.')
+                    or lower.startswith(stem_low + '_')
+                )
+                is_subdir_match = (s_dir != parent) and (stem_low in lower or 'english' in lower or '.en.' in lower)
+                if not (is_direct_match or is_subdir_match):
+                    continue
+                full_path = os.path.join(s_dir, fname)
+                norm_path = os.path.normcase(os.path.abspath(full_path))
+                if norm_path in seen_paths or not os.path.isfile(full_path):
+                    continue
+                try:
+                    if os.path.getsize(full_path) <= 30:
+                        continue
+                except OSError:
+                    continue
+                seen_paths.add(norm_path)
+                # Extract language hint from suffix like stem.en.vtt or stem.en-US.srt
+                suffix = fname[len(stem):] if lower.startswith(stem_low) else fname
+                parts = [p for p in re.split(r'[._\s]+', suffix) if p and p.lower() not in ('vtt', 'srt', 'ass', 'ssa')]
+                lang = parts[-1].lower() if parts else 'en'
+                base_lang = lang.split('-')[0]
+                label = lang_labels.get(lang) or lang_labels.get(base_lang) or lang
+                tracks.append({'url': full_path, 'lang': lang, 'label': label})
+        except Exception:
+            pass
     return tracks
+
+
+def _fetch_subtitle_bytes(sub_url: str, sub_headers: Dict[str, str]) -> bytes:
+    """Fetch raw subtitle bytes from a local file, file:// URI, or HTTP(S) URL."""
+    import urllib.request
+
+    if sub_url.startswith("file://"):
+        local_f = sub_url[7:]
+        if os.name == 'nt' and local_f.startswith('/') and len(local_f) > 2 and local_f[2] == ':':
+            local_f = local_f.lstrip('/')
+        if os.path.isfile(local_f):
+            with open(local_f, 'rb') as lf:
+                return lf.read()
+        return b""
+    if os.path.isfile(sub_url):
+        with open(sub_url, 'rb') as lf:
+            return lf.read()
+
+    data = b""
+    try:
+        from curl_cffi import requests as c_requests
+        from curl_cffi.curl import CurlOpt
+        c_opts = {}
+        try:
+            from series_detector import resolve_doh_ip
+            sub_host = (urlparse(sub_url).netloc or '').split(':')[0].lower()
+            sip = resolve_doh_ip(sub_host)
+            if sip and sub_host:
+                c_opts[CurlOpt.RESOLVE] = [f"{sub_host}:443:{sip}"]
+        except Exception:
+            pass
+        r_sub = c_requests.get(sub_url, headers=sub_headers, impersonate="chrome", timeout=15, curl_options=c_opts)
+        if r_sub.status_code == 200:
+            data = r_sub.content
+    except Exception:
+        data = b""
+    if not data:
+        req = urllib.request.Request(sub_url, headers=sub_headers)
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = resp.read()
+    return data
+
+
+def _resolve_hls_subtitle_playlist(
+    m3u8_text: str,
+    m3u8_url: str,
+    sub_headers: Dict[str, str],
+) -> bytes:
+    """Resolve a segmented HLS WebVTT playlist (#EXTM3U) into a single merged WebVTT byte payload."""
+    from urllib.parse import urljoin
+
+    seg_urls: List[str] = []
+    for raw_ln in m3u8_text.splitlines():
+        ln = raw_ln.strip()
+        if not ln or ln.startswith('#'):
+            continue
+        seg_urls.append(urljoin(m3u8_url, ln))
+    if not seg_urls:
+        return b""
+
+    merged_blocks: List[str] = ["WEBVTT"]
+    for seg_u in seg_urls[:300]:
+        try:
+            seg_bytes = _fetch_subtitle_bytes(seg_u, sub_headers)
+            seg_txt = seg_bytes.decode('utf-8', errors='replace').lstrip('\ufeff').replace('\r\n', '\n').replace('\r', '\n')
+            if '-->' not in seg_txt:
+                continue
+            # Strip segment's WEBVTT header / X-TIMESTAMP-MAP preamble before first cue
+            blocks = re.split(r'\n{2,}', seg_txt.strip())
+            for blk in blocks:
+                blk_s = blk.strip()
+                if not blk_s:
+                    continue
+                if blk_s.upper().startswith(('WEBVTT', 'NOTE', 'STYLE', 'REGION', 'X-TIMESTAMP-MAP')):
+                    continue
+                if '-->' in blk_s:
+                    merged_blocks.append(blk_s)
+        except Exception:
+            continue
+
+    if len(merged_blocks) <= 1:
+        return b""
+    return ("\n\n".join(merged_blocks) + "\n").encode('utf-8')
 
 
 def embed_soft_subtitles(
@@ -2463,42 +2621,71 @@ def embed_soft_subtitles(
         return False
 
     # Filter strictly for English subtitle tracks (drop other languages to maximize speed & save space)
+    _foreign_label_tokens = (
+        'indonesia', 'spanish', 'espanol', 'portugues', 'thai', 'arabic',
+        'vietnam', 'french', 'german', 'italian', 'russian', 'japanese',
+        'korean', 'chinese', 'hindi', 'turkish', 'polish', 'dutch', 'malay', 'filipino'
+    )
+    _foreign_lang_prefixes = (
+        'id', 'ind', 'es', 'pt', 'th', 'ar', 'vi', 'fr', 'de', 'it', 'ru',
+        'ja', 'ko', 'zh', 'hi', 'tr', 'pl', 'nl', 'ms', 'fil', 'tl'
+    )
+
     english_tracks = []
     for tr in valid_tracks:
         lang = tr['lang'].lower()
         lbl = tr['label'].lower()
         u = tr['url'].lower()
-        is_explicit_en = lang in ('en', 'eng') or 'english' in lbl or 'sub_en' in u or 'eng.vtt' in u
-        is_foreign = any(
-            f in lbl for f in ['indonesia', 'spanish', 'espanol', 'portugues', 'thai', 'arabic', 'vietnam', 'french', 'german', 'italian', 'russian', 'japanese', 'korean', 'chinese']
-        ) or any(
-            lang.startswith(f) for f in ['id', 'ind', 'es', 'pt', 'th', 'ar', 'vi', 'fr', 'de', 'it', 'ru', 'ja', 'ko', 'zh']
+        is_explicit_en = (
+            lang in ('en', 'eng')
+            or lang.startswith('en-')
+            or 'english' in lbl
+            or 'sub_en' in u
+            or 'eng.vtt' in u
+            or bool(re.search(r'(?:^|[/_.\-])(?:en|eng|english)(?:[/_.\-]|$)', u))
+        )
+        is_foreign = any(f in lbl for f in _foreign_label_tokens) or any(
+            lang == f or lang.startswith(f + '-') or (len(f) == 3 and lang.startswith(f))
+            for f in _foreign_lang_prefixes
         )
         if is_explicit_en and not is_foreign:
             english_tracks.append(tr)
 
-    # Fallback to first non-foreign track if language tag was missing/generic
+    # Fallback to non-foreign tracks if language tag was missing/generic
     if not english_tracks:
-        fallback = [tr for tr in valid_tracks if not any(
-            f in tr['label'].lower() for f in ['indonesia', 'spanish', 'portugues', 'thai', 'arabic', 'vietnam', 'french', 'german', 'italian', 'russian', 'japanese', 'korean', 'chinese']
-        )]
-        if fallback:
-            english_tracks = [fallback[0]]
+        english_tracks = [
+            tr for tr in valid_tracks
+            if not any(f in tr['label'].lower() for f in _foreign_label_tokens)
+            and not any(
+                tr['lang'].lower() == f or tr['lang'].lower().startswith(f + '-')
+                for f in _foreign_lang_prefixes
+            )
+        ]
 
-    # Retain strictly the single best English track
-    selected_tracks = english_tracks[:1]
-    if not selected_tracks:
+    if not english_tracks:
         return False
 
+    def _score_english_track(tr: Dict[str, Any]) -> Tuple[int, int, int, int, int]:
+        lbl = tr['label'].lower()
+        u = tr['url'].lower()
+        lang = tr['lang'].lower()
+        is_explicit = 1 if (lang in ('en', 'eng') or 'english' in lbl) else 0
+        is_default = 1 if tr.get('default') else 0
+        is_not_forced = 0 if ('forced' in lbl or 'forced' in u or tr.get('forced')) else 1
+        is_not_auto = 0 if ('auto' in lbl or 'asr' in lbl) else 1
+        fmt_prio = 3 if '.srt' in u else (2 if '.ass' in u or '.ssa' in u else (1 if '.vtt' in u else 0))
+        return (is_explicit, is_not_forced, is_not_auto, is_default, fmt_prio)
+
+    candidate_tracks = sorted(english_tracks, key=_score_english_track, reverse=True)
+
     import tempfile
-    import urllib.request
     import shutil
 
     temp_dir = tempfile.mkdtemp(prefix="uvd_subs_")
     downloaded_sub_files = []
 
     try:
-        for idx, tr in enumerate(selected_tracks):
+        for idx, tr in enumerate(candidate_tracks):
             sub_url = tr['url']
             sub_headers = {
                 'User-Agent': (
@@ -2515,51 +2702,29 @@ def embed_soft_subtitles(
             if tr.get('referer') and not any(k.lower() == 'referer' for k in sub_headers):
                 sub_headers['Referer'] = tr['referer']
 
-            ext = '.srt' if '.srt' in sub_url.lower() else '.vtt'
+            lower_sub_u = sub_url.lower()
+            ext = '.srt' if '.srt' in lower_sub_u else ('.ass' if '.ass' in lower_sub_u else ('.ssa' if '.ssa' in lower_sub_u else '.vtt'))
             sub_path = os.path.join(temp_dir, f"sub_{idx}{ext}")
 
             try:
-                data = b""
-                if sub_url.startswith("file://"):
-                    local_f = sub_url[7:]
-                    if os.name == 'nt' and local_f.startswith('/') and len(local_f) > 2 and local_f[2] == ':':
-                        local_f = local_f.lstrip('/')
-                    if os.path.isfile(local_f):
-                        with open(local_f, 'rb') as lf:
-                            data = lf.read()
-                elif os.path.isfile(sub_url):
-                    with open(sub_url, 'rb') as lf:
-                        data = lf.read()
-                else:
-                    data = b""
-                    try:
-                        from curl_cffi import requests as c_requests
-                        from curl_cffi.curl import CurlOpt
-                        c_opts = {}
-                        try:
-                            from series_detector import resolve_doh_ip
-                            sub_host = (urlparse(sub_url).netloc or '').split(':')[0].lower()
-                            sip = resolve_doh_ip(sub_host)
-                            if sip and sub_host:
-                                c_opts[CurlOpt.RESOLVE] = [f"{sub_host}:443:{sip}"]
-                        except Exception:
-                            pass
-                        r_sub = c_requests.get(sub_url, headers=sub_headers, impersonate="chrome", timeout=15, curl_options=c_opts)
-                        if r_sub.status_code == 200:
-                            data = r_sub.content
-                    except Exception:
-                        data = b""
-                    if not data:
-                        req = urllib.request.Request(sub_url, headers=sub_headers)
-                        with urllib.request.urlopen(req, timeout=15) as resp:
-                            data = resp.read()
+                data = _fetch_subtitle_bytes(sub_url, sub_headers)
+                if data and data.lstrip().startswith(b'#EXTM3U'):
+                    m3u8_txt = data.decode('utf-8', errors='replace')
+                    data = _resolve_hls_subtitle_playlist(m3u8_txt, sub_url, sub_headers)
+                    ext = '.vtt'
+                    sub_path = os.path.join(temp_dir, f"sub_{idx}{ext}")
 
                 if len(data) > 30 and (b'WEBVTT' in data or b'-->' in data or b'[Script Info]' in data):
+                    decoded_preview = data[:4096].decode('utf-8', errors='replace')
+                    if _is_thumbnail_vtt_content(decoded_preview):
+                        continue
                     with open(sub_path, 'wb') as sf:
                         sf.write(data)
                     downloaded_sub_files.append((sub_path, tr))
+                    # Stop once we have the single best valid English track
+                    break
             except Exception:
-                pass
+                continue
 
         if not downloaded_sub_files:
             return False

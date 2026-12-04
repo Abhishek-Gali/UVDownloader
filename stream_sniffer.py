@@ -196,6 +196,241 @@ def _extract_streams_from_json(
     return found
 
 
+_SUB_LANG_TABLE: List[Tuple[str, str, Tuple[str, ...]]] = [
+    ("en", "English", ("en", "eng", "english", "en-us", "en-gb", "en-orig")),
+    ("id", "Indonesian", ("id", "ind", "indo", "indonesian", "bahasa")),
+    ("es", "Spanish", ("es", "spa", "esp", "spanish", "espanol", "lat")),
+    ("fr", "French", ("fr", "fra", "fre", "french", "francais")),
+    ("th", "Thai", ("th", "tha", "thai")),
+    ("ar", "Arabic", ("ar", "ara", "arab", "arabic")),
+    ("pt", "Portuguese", ("pt", "por", "pt-br", "portuguese", "portugues")),
+    ("de", "German", ("de", "deu", "ger", "german", "deutsch")),
+    ("it", "Italian", ("it", "ita", "italian", "italiano")),
+    ("ru", "Russian", ("ru", "rus", "russian")),
+    ("vi", "Vietnamese", ("vi", "vie", "viet", "vietnamese")),
+    ("ja", "Japanese", ("ja", "jpn", "jp", "japanese")),
+    ("ko", "Korean", ("ko", "kor", "kr", "korean")),
+    ("zh", "Chinese", ("zh", "chi", "zho", "zh-cn", "zh-tw", "chinese")),
+    ("hi", "Hindi", ("hi", "hin", "hindi")),
+    ("tr", "Turkish", ("tr", "tur", "turkish")),
+    ("pl", "Polish", ("pl", "pol", "polish")),
+    ("nl", "Dutch", ("nl", "nld", "dut", "dutch")),
+    ("ms", "Malay", ("ms", "msa", "may", "malay")),
+    ("fil", "Filipino", ("fil", "tl", "tgl", "filipino", "tagalog")),
+]
+
+_SUB_URL_LANG_PATTERNS: List[Tuple[str, str, re.Pattern]] = [
+    (
+        code,
+        label,
+        re.compile(
+            r"(?:^|[/_.\-=&?])(?:" + "|".join(re.escape(a) for a in aliases) + r")(?:[/_.\-=&?]|$)",
+            re.I,
+        ),
+    )
+    for code, label, aliases in _SUB_LANG_TABLE
+]
+
+_NON_SUBTITLE_MARKERS = (
+    "thumbnail", "thumbnails", "storyboard", "sprite", "sprites",
+    "preview", "trickplay", ".bif", "chapters", "metadata",
+)
+
+
+def _is_thumbnail_or_non_subtitle(url: str, label: str = "", kind: str = "") -> bool:
+    """Return True if a track/URL is a storyboard thumbnail, sprite, or metadata track rather than captions."""
+    kind_l = (kind or "").strip().lower()
+    if kind_l in ("thumbnails", "thumbnail", "metadata", "chapters"):
+        return True
+    combined = f"{url or ''} {label or ''}".lower()
+    return any(tok in combined for tok in _NON_SUBTITLE_MARKERS)
+
+
+def _infer_subtitle_lang_and_label(
+    url: str = "",
+    raw_lang: str = "",
+    raw_label: str = "",
+) -> Tuple[str, str]:
+    """Normalize subtitle language code and human-readable label from metadata or URL tokens."""
+    lbl_clean = (raw_label or "").strip()
+    lang_clean = (raw_lang or "").strip().lower().replace("_", "-")
+    lbl_low = lbl_clean.lower()
+
+    # 1. Check explicit language code first
+    if lang_clean:
+        base_lang = lang_clean.split("-")[0]
+        for code, label, aliases in _SUB_LANG_TABLE:
+            if lang_clean in aliases or base_lang == code:
+                return code, (lbl_clean or label)
+
+    # 2. Check label text
+    if lbl_low:
+        for code, label, aliases in _SUB_LANG_TABLE:
+            if lbl_low == code or lbl_low in aliases or label.lower() in lbl_low:
+                return code, lbl_clean
+
+    # 3. Infer from URL path/query token boundaries (avoids false positives like 'index.vtt' -> 'ind')
+    url_path = (url or "").split("#", 1)[0]
+    for code, label, pat in _SUB_URL_LANG_PATTERNS:
+        if pat.search(url_path):
+            return code, (lbl_clean or label)
+
+    # 4. Fallback
+    if lang_clean:
+        return lang_clean[:3], (lbl_clean or lang_clean.upper())
+    if lbl_clean:
+        return lbl_low[:3], lbl_clean
+    return "en", "English"
+
+
+def _merge_subtitle_entry(
+    target_list: List[Dict[str, Any]],
+    entry: Dict[str, Any],
+) -> None:
+    """Insert or enrich a subtitle entry in target_list deduplicated by URL."""
+    url = entry.get("url")
+    if not url:
+        return
+    existing = next((s for s in target_list if s.get("url") == url), None)
+    if existing:
+        if entry.get("label") and existing.get("label") in ("", "English", existing.get("lang")):
+            existing["label"] = entry["label"]
+        if entry.get("lang") and not existing.get("lang"):
+            existing["lang"] = entry["lang"]
+        if entry.get("default"):
+            existing["default"] = True
+        if entry.get("forced"):
+            existing["forced"] = True
+        if entry.get("referer") and not existing.get("referer"):
+            existing["referer"] = entry["referer"]
+        if entry.get("headers") and not existing.get("headers"):
+            existing["headers"] = entry["headers"]
+    else:
+        target_list.append(entry)
+
+
+def _extract_subtitles_from_m3u8(
+    manifest_text: str,
+    manifest_url: str,
+    referer: str,
+    headers: Dict[str, str],
+) -> List[Dict[str, Any]]:
+    """Parse #EXT-X-MEDIA:TYPE=SUBTITLES entries from an HLS master playlist."""
+    if not manifest_text or "#EXT-X-MEDIA" not in manifest_text:
+        return []
+    from urllib.parse import urljoin
+
+    subs: List[Dict[str, Any]] = []
+    attr_re = re.compile(r'([A-Z0-9-]+)=("([^"]*)"|([^,\s]*))')
+    for line in manifest_text.splitlines():
+        line_s = line.strip()
+        if not line_s.startswith("#EXT-X-MEDIA:"):
+            continue
+        attrs: Dict[str, str] = {}
+        for m in attr_re.finditer(line_s[len("#EXT-X-MEDIA:"):]):
+            k = m.group(1).upper()
+            v = m.group(3) if m.group(3) is not None else (m.group(4) or "")
+            attrs[k] = v
+        if attrs.get("TYPE", "").upper() != "SUBTITLES":
+            continue
+        raw_uri = (attrs.get("URI") or "").strip()
+        if not raw_uri:
+            continue
+        abs_uri = urljoin(manifest_url, raw_uri)
+        raw_name = attrs.get("NAME") or ""
+        raw_lang = attrs.get("LANGUAGE") or ""
+        if _is_thumbnail_or_non_subtitle(abs_uri, raw_name):
+            continue
+        lang, label = _infer_subtitle_lang_and_label(abs_uri, raw_lang, raw_name)
+        is_default = attrs.get("DEFAULT", "").upper() == "YES" or (lang == "en" and attrs.get("FORCED", "").upper() != "YES")
+        _merge_subtitle_entry(subs, {
+            "url": abs_uri,
+            "lang": lang,
+            "label": label,
+            "default": is_default,
+            "forced": attrs.get("FORCED", "").upper() == "YES",
+            "referer": referer,
+            "headers": headers,
+        })
+    return subs
+
+
+def _extract_subtitles_from_json(
+    data: Any,
+    referer: str,
+    headers: Dict[str, str],
+) -> List[Dict[str, Any]]:
+    """Recursively scan JSON API payloads for subtitle/caption track URLs and metadata."""
+    from urllib.parse import urljoin
+
+    found: List[Dict[str, Any]] = []
+    sub_exts = (".vtt", ".srt", ".ass", ".ssa")
+    sub_hints = ("sub", "caption", "/subs/", "/subtitles/")
+
+    def _is_sub_url(u: str, in_sub_container: bool = False) -> bool:
+        ul = u.lower().split("#", 1)[0]
+        path_only = ul.split("?", 1)[0]
+        if any(path_only.endswith(ext) or ext in ul for ext in sub_exts):
+            return True
+        if in_sub_container and any(h in ul for h in sub_hints):
+            return True
+        return False
+
+    def _resolve(u: str) -> str:
+        u = u.strip()
+        if u.startswith(("http://", "https://")):
+            return u
+        if referer and referer.startswith(("http://", "https://")) and (u.startswith("/") or any(ext in u.lower() for ext in sub_exts)):
+            return urljoin(referer, u)
+        return u
+
+    def _walk(node: Any, in_sub_container: bool = False):
+        if isinstance(node, dict):
+            tr_url = node.get("file") or node.get("src") or node.get("url") or node.get("link")
+            tr_kind = str(node.get("kind") or node.get("type") or "")
+            tr_lbl = str(node.get("label") or node.get("name") or node.get("title") or "")
+            tr_lang = str(node.get("lang") or node.get("language") or node.get("srclang") or "")
+            if isinstance(tr_url, str) and tr_url.strip():
+                abs_url = _resolve(tr_url)
+                if abs_url.startswith(("http://", "https://")) and not _is_thumbnail_or_non_subtitle(abs_url, tr_lbl, tr_kind):
+                    if tr_kind.lower() in ("captions", "subtitles", "subtitle") or _is_sub_url(abs_url, in_sub_container):
+                        lang, label = _infer_subtitle_lang_and_label(abs_url, tr_lang, tr_lbl)
+                        is_def = bool(node.get("default", False)) or (lang == "en")
+                        _merge_subtitle_entry(found, {
+                            "url": abs_url,
+                            "lang": lang,
+                            "label": label,
+                            "default": is_def,
+                            "referer": referer,
+                            "headers": headers,
+                        })
+
+            for k, v in node.items():
+                kl = str(k).lower()
+                child_sub = in_sub_container or kl in ("tracks", "subtitles", "captions", "subs", "texttracks", "text_tracks")
+                if isinstance(v, (dict, list)):
+                    _walk(v, in_sub_container=child_sub)
+                elif isinstance(v, str) and child_sub and v.strip():
+                    abs_url = _resolve(v)
+                    if abs_url.startswith(("http://", "https://")) and not _is_thumbnail_or_non_subtitle(abs_url, kl):
+                        if _is_sub_url(abs_url, True):
+                            lang, label = _infer_subtitle_lang_and_label(abs_url)
+                            _merge_subtitle_entry(found, {
+                                "url": abs_url,
+                                "lang": lang,
+                                "label": label,
+                                "default": (lang == "en"),
+                                "referer": referer,
+                                "headers": headers,
+                            })
+        elif isinstance(node, list):
+            for item in node:
+                _walk(item, in_sub_container=in_sub_container)
+
+    _walk(data)
+    return found
+
+
 def clean_page_title(title: str) -> str:
     """Clean common website suffixes and prefixes from a page title for file naming."""
     if not title:
@@ -768,13 +1003,22 @@ def _http_sniff_stream(
                             "headers": frame_hdrs,
                             "manifest_text": manifest_txt,
                         })
+                    if manifest_txt:
+                        for m_sub in _extract_subtitles_from_m3u8(manifest_txt, p_src, page_u, frame_hdrs):
+                            _merge_subtitle_entry(found_subs, m_sub)
                 for sub in p_data.get("subtitles") or []:
                     if sub.get("src"):
-                        found_subs.append({
-                            "url": sub["src"],
-                            "lang": sub.get("lang") or "en",
-                            "label": sub.get("label") or "English",
-                            "default": bool(sub.get("default", False)),
+                        sub_u = urljoin(page_u, str(sub["src"]).strip())
+                        if _is_thumbnail_or_non_subtitle(sub_u, str(sub.get("label") or "")):
+                            continue
+                        s_lang, s_label = _infer_subtitle_lang_and_label(
+                            sub_u, str(sub.get("lang") or ""), str(sub.get("label") or "")
+                        )
+                        _merge_subtitle_entry(found_subs, {
+                            "url": sub_u,
+                            "lang": s_lang,
+                            "label": s_label,
+                            "default": bool(sub.get("default", False) or s_lang == "en"),
                             "referer": page_u,
                             "headers": frame_hdrs,
                         })
@@ -793,10 +1037,30 @@ def _http_sniff_stream(
             prio = _classify_stream_url(cand)
             if prio is not None and not any(s["url"] == cand for s in found_streams):
                 found_streams.append({"url": cand, "priority": prio, "referer": page_u, "headers": frame_hdrs})
-        for tr_m in re.finditer(r'<track[^>]+src=["\']([^"\']+)["\']', html_text, re.I):
-            t_u = urljoin(page_u, html_lib.unescape(tr_m.group(1).strip()))
-            if not any(s["url"] == t_u for s in found_subs):
-                found_subs.append({"url": t_u, "lang": "en", "label": "English", "default": True, "referer": page_u, "headers": frame_hdrs})
+        for tr_m in re.finditer(r'<track\b([^>]+)>', html_text, re.I):
+            attrs_str = tr_m.group(1)
+            src_a = re.search(r'\bsrc=["\']([^"\']+)["\']', attrs_str, re.I)
+            if not src_a:
+                continue
+            t_u = urljoin(page_u, html_lib.unescape(src_a.group(1).strip()))
+            kind_a = re.search(r'\bkind=["\']([^"\']+)["\']', attrs_str, re.I)
+            srclang_a = re.search(r'\bsrclang=["\']([^"\']+)["\']', attrs_str, re.I)
+            label_a = re.search(r'\blabel=["\']([^"\']+)["\']', attrs_str, re.I)
+            t_kind = html_lib.unescape(kind_a.group(1).strip()) if kind_a else ""
+            t_lbl_raw = html_lib.unescape(label_a.group(1).strip()) if label_a else ""
+            t_lang_raw = html_lib.unescape(srclang_a.group(1).strip()) if srclang_a else ""
+            if _is_thumbnail_or_non_subtitle(t_u, t_lbl_raw, t_kind):
+                continue
+            t_lang, t_label = _infer_subtitle_lang_and_label(t_u, t_lang_raw, t_lbl_raw)
+            is_def = bool(re.search(r'\bdefault\b', attrs_str, re.I)) or (t_lang == "en")
+            _merge_subtitle_entry(found_subs, {
+                "url": t_u,
+                "lang": t_lang,
+                "label": t_label,
+                "default": is_def,
+                "referer": page_u,
+                "headers": frame_hdrs,
+            })
 
         # 4. OtakuThemes / HiAnime REST server resolution (zero-browser)
         if depth == 0 and not any(s["priority"] <= 3 for s in found_streams):
@@ -1058,10 +1322,9 @@ def sniff_stream(
                     # Check for streaming manifests or video sources
                     stream_priority = _classify_stream_url(req_url)
 
-                    # Check for subtitle files (.vtt / .srt or subtitle tracks), ignoring storyboard thumbnails
-                    is_thumbnail_vtt = "thumbnail" in lower_url or "sprite" in lower_url or "preview" in lower_url
-                    is_sub = not is_thumbnail_vtt and (
-                        any(ext in lower_url for ext in [".vtt", ".srt"]) or (
+                    # Check for subtitle files (.vtt / .srt / .ass / .ssa or subtitle tracks), ignoring storyboard thumbnails
+                    is_sub = not _is_thumbnail_or_non_subtitle(req_url) and (
+                        any(ext in lower_url for ext in [".vtt", ".srt", ".ass", ".ssa"]) or (
                             any(tag in lower_url for tag in ["/subs/", "/subtitles/", "sub_en", "eng.vtt", "caption"])
                             and stream_priority is None
                         )
@@ -1069,40 +1332,15 @@ def sniff_stream(
 
                     if is_sub and stream_priority is None:
                         headers = dict(request.headers)
-                        lang = "en"
-                        label = "English"
-                        if any(x in lower_url for x in ["ind", "indo", "id."]):
-                            lang, label = "id", "Indonesian"
-                        elif any(x in lower_url for x in ["spa", "es."]):
-                            lang, label = "es", "Spanish"
-                        elif any(x in lower_url for x in ["fra", "fr."]):
-                            lang, label = "fr", "French"
-                        elif any(x in lower_url for x in ["tha", "th."]):
-                            lang, label = "th", "Thai"
-                        elif any(x in lower_url for x in ["ara", "ar."]):
-                            lang, label = "ar", "Arabic"
-                        elif any(x in lower_url for x in ["por", "pt."]):
-                            lang, label = "pt", "Portuguese"
-                        elif any(x in lower_url for x in ["ger", "de."]):
-                            lang, label = "de", "German"
-                        elif any(x in lower_url for x in ["ita", "it."]):
-                            lang, label = "it", "Italian"
-                        elif any(x in lower_url for x in ["rus", "ru."]):
-                            lang, label = "ru", "Russian"
-                        elif any(x in lower_url for x in ["vie", "vi."]):
-                            lang, label = "vi", "Vietnamese"
-                        elif any(x in lower_url for x in ["jpn", "ja.", "japan"]):
-                            lang, label = "ja", "Japanese"
-
-                        if not any(s["url"] == req_url for s in captured_subtitles):
-                            captured_subtitles.append({
-                                "url": req_url,
-                                "lang": lang,
-                                "label": label,
-                                "referer": headers.get("referer"),
-                                "headers": headers,
-                                "default": (lang == "en")
-                            })
+                        lang, label = _infer_subtitle_lang_and_label(req_url)
+                        _merge_subtitle_entry(captured_subtitles, {
+                            "url": req_url,
+                            "lang": lang,
+                            "label": label,
+                            "referer": headers.get("referer"),
+                            "headers": headers,
+                            "default": (lang == "en"),
+                        })
 
                     if stream_priority is not None and not any(s["url"] == req_url for s in captured_streams):
                         headers = _sanitize_captured_headers(dict(request.headers))
@@ -1169,14 +1407,34 @@ def sniff_stream(
                                             "headers": req_headers,
                                             "manifest_text": body,
                                         })
+                                    if "#EXT-X-MEDIA" in body:
+                                        for m_sub in _extract_subtitles_from_m3u8(
+                                            body, raw_url, req_headers.get("referer") or nav_url, req_headers
+                                        ):
+                                            _merge_subtitle_entry(captured_subtitles, m_sub)
                             except Exception:
                                 pass
+
+                        # Detect extensionless subtitle responses by Content-Type
+                        if response.status == 200 and not too_large and not _is_thumbnail_or_non_subtitle(raw_url) and any(
+                            ct in ctype for ct in ("text/vtt", "application/x-subrip", "text/srt", "text/x-ssa", "text/x-ass")
+                        ):
+                            req_headers = dict(response.request.headers)
+                            s_lang, s_label = _infer_subtitle_lang_and_label(raw_url)
+                            _merge_subtitle_entry(captured_subtitles, {
+                                "url": raw_url,
+                                "lang": s_lang,
+                                "label": s_label,
+                                "default": (s_lang == "en"),
+                                "referer": req_headers.get("referer"),
+                                "headers": req_headers,
+                            })
 
                         # Extract stream URLs & subtitle tracks from player JSON API responses
                         if response.status == 200 and not too_large and ("json" in ctype or any(k in resp_url for k in ["/sources", "/servers", "/stream/", "/sub", "tracks", "/ajax/", "/embed/", "/api/", "/player"])):
                             if "json" in ctype or "text" in ctype:
                                 text = response.text()
-                                if any(tok in text for tok in (".m3u8", ".mpd", "master.txt", "sources", "tracks", "subtitles", ".vtt")):
+                                if any(tok in text for tok in (".m3u8", ".mpd", "master.txt", "sources", "tracks", "subtitles", "captions", ".vtt", ".srt", ".ass")):
                                     import json as json_mod
                                     try:
                                         data = json_mod.loads(text)
@@ -1186,24 +1444,8 @@ def sniff_stream(
                                             if not any(s["url"] == stream_cand["url"] for s in captured_streams):
                                                 captured_streams.append(stream_cand)
 
-                                        tracks = data.get("tracks") or data.get("subtitles") or [] if isinstance(data, dict) else []
-                                        if isinstance(tracks, list):
-                                            for tr in tracks:
-                                                if isinstance(tr, dict):
-                                                    tr_url = tr.get("file") or tr.get("src") or tr.get("url")
-                                                    if tr_url and any(ext in tr_url.lower() for ext in [".vtt", ".srt", "sub"]):
-                                                        tr_lang = tr.get("lang") or tr.get("language") or tr.get("label") or "en"
-                                                        tr_label = tr.get("label") or tr.get("name") or tr_lang
-                                                        is_def = tr.get("default", False) or (str(tr_lang).lower() in ("en", "eng", "english"))
-                                                        if not any(s["url"] == tr_url for s in captured_subtitles):
-                                                            captured_subtitles.append({
-                                                                "url": tr_url,
-                                                                "lang": tr_lang,
-                                                                "label": tr_label,
-                                                                "default": bool(is_def),
-                                                                "referer": api_ref,
-                                                                "headers": req_headers,
-                                                            })
+                                        for sub_cand in _extract_subtitles_from_json(data, api_ref, req_headers):
+                                            _merge_subtitle_entry(captured_subtitles, sub_cand)
                                     except Exception:
                                         pass
                     except Exception:
@@ -1451,25 +1693,20 @@ def sniff_stream(
                                         t_src = tr.get("src")
                                         if not t_src:
                                             continue
-                                        existing = next((s for s in captured_subtitles if s["url"] == t_src), None)
-                                        tr_label = tr.get("label") or "English"
-                                        tr_lang = tr.get("lang") or "en"
-                                        if existing:
-                                            if tr.get("label"):
-                                                existing["label"] = tr_label
-                                            if tr.get("lang"):
-                                                existing["lang"] = tr_lang
-                                            if "default" in tr:
-                                                existing["default"] = bool(tr.get("default"))
-                                        else:
-                                            captured_subtitles.append({
-                                                "url": t_src,
-                                                "lang": tr_lang,
-                                                "label": tr_label,
-                                                "default": bool(tr.get("default", False)),
-                                                "referer": frame.url,
-                                                "headers": {"referer": frame.url}
-                                            })
+                                        t_lbl_raw = str(tr.get("label") or "").strip()
+                                        t_lang_raw = str(tr.get("lang") or "").strip()
+                                        t_kind = str(tr.get("kind") or "").strip()
+                                        if _is_thumbnail_or_non_subtitle(t_src, t_lbl_raw, t_kind):
+                                            continue
+                                        tr_lang, tr_label = _infer_subtitle_lang_and_label(t_src, t_lang_raw, t_lbl_raw)
+                                        _merge_subtitle_entry(captured_subtitles, {
+                                            "url": t_src,
+                                            "lang": tr_lang,
+                                            "label": tr_label,
+                                            "default": bool(tr.get("default", False) or tr_lang == "en"),
+                                            "referer": frame.url,
+                                            "headers": {"referer": frame.url},
+                                        })
                         except Exception:
                             pass
 
@@ -1646,6 +1883,9 @@ def sniff_stream(
     stream_url = chosen["url"]
     eff_ref = chosen.get("referer") or page_url
     eff_hdrs = _sanitize_captured_headers(chosen.get("headers"), referer=eff_ref)
+    if chosen.get("manifest_text") and "#EXT-X-MEDIA" in chosen["manifest_text"]:
+        for m_sub in _extract_subtitles_from_m3u8(chosen["manifest_text"], stream_url, eff_ref, eff_hdrs):
+            _merge_subtitle_entry(captured_subtitles, m_sub)
 
     return {
         "stream_url": stream_url,
