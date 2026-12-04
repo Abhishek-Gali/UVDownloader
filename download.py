@@ -2614,7 +2614,8 @@ def embed_soft_subtitles(
             'label': full_label,
             'default': is_default,
             'referer': t.get('referer'),
-            'headers': t.get('headers') or {}
+            'headers': t.get('headers') or {},
+            'content': t.get('content'),
         })
 
     if not valid_tracks:
@@ -2685,8 +2686,17 @@ def embed_soft_subtitles(
     downloaded_sub_files = []
 
     try:
+        def _set_header_ci(hdrs: Dict[str, str], key: str, val: str) -> None:
+            for existing_k in [k for k in hdrs if k.lower() == key.lower()]:
+                del hdrs[existing_k]
+            hdrs[key] = val
+
+        last_sub_err = ""
         for idx, tr in enumerate(candidate_tracks):
             sub_url = tr['url']
+            if str(sub_url).lower().startswith(('blob:', 'data:')):
+                last_sub_err = f"unsupported URI scheme ({sub_url[:24]})"
+                continue
             sub_headers = {
                 'User-Agent': (
                     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
@@ -2694,20 +2704,37 @@ def embed_soft_subtitles(
                 )
             }
             if custom_headers:
-                sub_headers.update(custom_headers)
+                for k, v in custom_headers.items():
+                    _set_header_ci(sub_headers, k, v)
             if tr.get('headers'):
                 for k, v in tr['headers'].items():
                     if k.lower() in ('referer', 'origin', 'user-agent'):
-                        sub_headers[k] = v
+                        _set_header_ci(sub_headers, k, v)
             if tr.get('referer') and not any(k.lower() == 'referer' for k in sub_headers):
-                sub_headers['Referer'] = tr['referer']
+                _set_header_ci(sub_headers, 'Referer', tr['referer'])
 
             lower_sub_u = sub_url.lower()
             ext = '.srt' if '.srt' in lower_sub_u else ('.ass' if '.ass' in lower_sub_u else ('.ssa' if '.ssa' in lower_sub_u else '.vtt'))
             sub_path = os.path.join(temp_dir, f"sub_{idx}{ext}")
 
             try:
-                data = _fetch_subtitle_bytes(sub_url, sub_headers)
+                if tr.get('content'):
+                    data = str(tr['content']).encode('utf-8')
+                else:
+                    try:
+                        data = _fetch_subtitle_bytes(sub_url, sub_headers)
+                    except Exception as fetch_exc:
+                        last_sub_err = str(fetch_exc)[:120]
+                        data = b""
+                    # Retry with clean headers (no video Referer/Origin) if subtitle CDN rejected mismatched referer
+                    if not data and sub_url.startswith(('http://', 'https://')):
+                        clean_headers = {'User-Agent': sub_headers.get('User-Agent', 'Mozilla/5.0')}
+                        try:
+                            data = _fetch_subtitle_bytes(sub_url, clean_headers)
+                        except Exception as fetch_exc2:
+                            last_sub_err = str(fetch_exc2)[:120]
+                            data = b""
+
                 if data and data.lstrip().startswith(b'#EXTM3U'):
                     m3u8_txt = data.decode('utf-8', errors='replace')
                     data = _resolve_hls_subtitle_playlist(m3u8_txt, sub_url, sub_headers)
@@ -2717,16 +2744,24 @@ def embed_soft_subtitles(
                 if len(data) > 30 and (b'WEBVTT' in data or b'-->' in data or b'[Script Info]' in data):
                     decoded_preview = data[:4096].decode('utf-8', errors='replace')
                     if _is_thumbnail_vtt_content(decoded_preview):
+                        last_sub_err = "thumbnail sprite VTT"
                         continue
                     with open(sub_path, 'wb') as sf:
                         sf.write(data)
                     downloaded_sub_files.append((sub_path, tr))
                     # Stop once we have the single best valid English track
                     break
-            except Exception:
+                elif not last_sub_err:
+                    last_sub_err = f"empty/invalid subtitle payload ({len(data)} bytes)"
+            except Exception as exc:
+                last_sub_err = str(exc)[:120]
                 continue
 
         if not downloaded_sub_files:
+            safe_print(
+                f"⚠️  [Thread {thread_id}] Could not download English subtitle "
+                f"({last_sub_err or 'no valid track'})."
+            )
             return False
 
         def _save_sidecar_subtitle() -> bool:

@@ -181,6 +181,37 @@ class TestSubtitleExtractorAndEmbedder(unittest.TestCase):
                 content = f.read()
             self.assertIn("Full English dialogue", content)
 
+    def test_embed_soft_subtitles_uses_browser_cached_content_and_skips_blob(self):
+        from download import embed_soft_subtitles
+        from stream_sniffer import _merge_subtitle_entry
+
+        subs = []
+        _merge_subtitle_entry(subs, {"url": "blob:https://example.com/123", "lang": "en", "label": "English"})
+        self.assertEqual(subs, [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vid = os.path.join(tmp, "cached.mp4")
+            with open(vid, "wb") as f:
+                f.write(b"\x00" * 1024)
+
+            tracks = [
+                {
+                    "url": "https://blocked-cdn.invalid/sub.vtt",
+                    "lang": "en",
+                    "label": "English",
+                    "default": True,
+                    "content": "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nBrowser captured line\n",
+                }
+            ]
+            with patch("download.has_subtitle_stream", return_value=False), \
+                 patch("download._find_ffmpeg_binary", return_value=None), \
+                 patch("download._fetch_subtitle_bytes", side_effect=AssertionError("Should not fetch when content is cached")):
+                ok = embed_soft_subtitles(vid, tracks)
+
+            self.assertTrue(ok)
+            with open(os.path.join(tmp, "cached.en.srt"), "r", encoding="utf-8") as f:
+                self.assertIn("Browser captured line", f.read())
+
 
 if __name__ == "__main__":
     unittest.main()

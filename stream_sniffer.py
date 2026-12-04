@@ -289,7 +289,7 @@ def _merge_subtitle_entry(
 ) -> None:
     """Insert or enrich a subtitle entry in target_list deduplicated by URL."""
     url = entry.get("url")
-    if not url:
+    if not url or str(url).lower().startswith(("blob:", "data:")):
         return
     existing = next((s for s in target_list if s.get("url") == url), None)
     if existing:
@@ -305,6 +305,8 @@ def _merge_subtitle_entry(
             existing["referer"] = entry["referer"]
         if entry.get("headers") and not existing.get("headers"):
             existing["headers"] = entry["headers"]
+        if entry.get("content") and not existing.get("content"):
+            existing["content"] = entry["content"]
     else:
         target_list.append(entry)
 
@@ -1415,20 +1417,28 @@ def sniff_stream(
                             except Exception:
                                 pass
 
-                        # Detect extensionless subtitle responses by Content-Type
-                        if response.status == 200 and not too_large and not _is_thumbnail_or_non_subtitle(raw_url) and any(
+                        # Capture subtitle response content directly from browser when available (avoids 403/token expiry later)
+                        is_sub_resp_ct = any(
                             ct in ctype for ct in ("text/vtt", "application/x-subrip", "text/srt", "text/x-ssa", "text/x-ass")
-                        ):
-                            req_headers = dict(response.request.headers)
-                            s_lang, s_label = _infer_subtitle_lang_and_label(raw_url)
-                            _merge_subtitle_entry(captured_subtitles, {
-                                "url": raw_url,
-                                "lang": s_lang,
-                                "label": s_label,
-                                "default": (s_lang == "en"),
-                                "referer": req_headers.get("referer"),
-                                "headers": req_headers,
-                            })
+                        )
+                        is_sub_resp_url = any(ext in path_part for ext in (".vtt", ".srt", ".ass", ".ssa"))
+                        if response.status == 200 and not too_large and not _is_thumbnail_or_non_subtitle(raw_url) and (is_sub_resp_ct or is_sub_resp_url):
+                            try:
+                                sub_body = response.text()
+                                if sub_body and len(sub_body) > 30 and ("WEBVTT" in sub_body or "-->" in sub_body or "[Script Info]" in sub_body):
+                                    req_headers = dict(response.request.headers)
+                                    s_lang, s_label = _infer_subtitle_lang_and_label(raw_url)
+                                    _merge_subtitle_entry(captured_subtitles, {
+                                        "url": raw_url,
+                                        "lang": s_lang,
+                                        "label": s_label,
+                                        "default": (s_lang == "en"),
+                                        "referer": req_headers.get("referer"),
+                                        "headers": req_headers,
+                                        "content": sub_body,
+                                    })
+                            except Exception:
+                                pass
 
                         # Extract stream URLs & subtitle tracks from player JSON API responses
                         if response.status == 200 and not too_large and ("json" in ctype or any(k in resp_url for k in ["/sources", "/servers", "/stream/", "/sub", "tracks", "/ajax/", "/embed/", "/api/", "/player"])):
@@ -1657,7 +1667,7 @@ def sniff_stream(
                                     if (src && !src.startsWith('blob:')) streams.push(src);
                                 });
                                 queryAllDeep('track').forEach(t => {
-                                    if (t.src) tracks.push({src: t.src, label: t.label || '', lang: t.srclang || '', default: t.default, kind: t.kind || ''});
+                                    if (t.src && !t.src.startsWith('blob:') && !t.src.startsWith('data:')) tracks.push({src: t.src, label: t.label || '', lang: t.srclang || '', default: t.default, kind: t.kind || ''});
                                 });
                                 let scriptText = '';
                                 document.querySelectorAll('script:not([src])').forEach(sc => {
