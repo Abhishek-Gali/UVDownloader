@@ -14,6 +14,8 @@ if sys.stderr and hasattr(sys.stderr, 'reconfigure'):
 
 from yt_dlp import YoutubeDL
 from yt_dlp.postprocessor import PostProcessor
+import base64
+import json
 import os
 import subprocess
 import re
@@ -1669,6 +1671,7 @@ def probe_available_video_qualities(
                     sniff_kwargs["audio_pref"] = audio_pref
                 sniffed = sniff_stream(clean_url, **sniff_kwargs)
                 if sniffed and sniffed.get('stream_url'):
+                    sniffed['_cached_at'] = time.monotonic()
                     with _STREAM_CACHE_LOCK:
                         _STREAM_CACHE[clean_url] = sniffed
                     if domain:
@@ -1731,6 +1734,7 @@ def probe_available_video_qualities(
                             sniff_kwargs["audio_pref"] = audio_pref
                         sniffed = sniff_stream(clean_url, **sniff_kwargs)
                         if sniffed and sniffed.get('stream_url'):
+                            sniffed['_cached_at'] = time.monotonic()
                             with _STREAM_CACHE_LOCK:
                                 _STREAM_CACHE[clean_url] = sniffed
                             if domain:
@@ -2932,6 +2936,69 @@ _STREAM_CACHE_COND = threading.Condition(_STREAM_CACHE_LOCK)
 _ACTIVE_PREFETCH_URL: Optional[str] = None
 
 
+def _to_origin_referer(ref_url: Optional[str]) -> Optional[str]:
+    """Return origin-only Referer ('https://host/') if ref_url includes a sub-path, query, or fragment."""
+    if not ref_url or not isinstance(ref_url, str):
+        return None
+    try:
+        pr = urlparse(ref_url.strip())
+        if not pr.netloc:
+            return None
+        if (pr.path and pr.path != '/') or pr.query or pr.fragment:
+            return f"{pr.scheme or 'https'}://{pr.netloc}/"
+    except Exception:
+        pass
+    return None
+
+
+def _is_sniffed_entry_stale(entry: Optional[Dict[str, Any]], max_age_sec: float = 45.0) -> bool:
+    """Return True if a cached sniffed stream entry is too old or its signed token is near/past expiry."""
+    if not entry or not isinstance(entry, dict):
+        return True
+    cached_at = entry.get('_cached_at')
+    if isinstance(cached_at, (int, float)) and (time.monotonic() - cached_at) > max_age_sec:
+        return True
+    stream_u = entry.get('stream_url') or ''
+    if not stream_u:
+        return True
+    now_epoch = time.time()
+    try:
+        from urllib.parse import parse_qs
+        qs = parse_qs(urlparse(stream_u).query)
+        for key in ('exp', 'expires'):
+            for raw_val in qs.get(key, []):
+                if raw_val.isdigit():
+                    exp_ts = int(raw_val)
+                    if 1_600_000_000 <= exp_ts <= 4_000_000_000 and now_epoch >= (exp_ts - 25):
+                        return True
+        for tok in qs.get('token', []):
+            head = tok.split('.', 1)[0]
+            if head:
+                pad = '=' * ((4 - len(head) % 4) % 4)
+                try:
+                    dec = base64.urlsafe_b64decode(head + pad).decode('utf-8', errors='ignore')
+                    ts_part = dec.split('|', 1)[0].strip()
+                    if ts_part.isdigit():
+                        exp_ts = int(ts_part)
+                        if 1_600_000_000 <= exp_ts <= 4_000_000_000 and now_epoch >= (exp_ts - 25):
+                            return True
+                except Exception:
+                    pass
+            parts = tok.split('.')
+            if len(parts) >= 2 and parts[1]:
+                pad = '=' * ((4 - len(parts[1]) % 4) % 4)
+                try:
+                    payload = json.loads(base64.urlsafe_b64decode(parts[1] + pad))
+                    exp_val = payload.get('exp')
+                    if isinstance(exp_val, (int, float)) and 1_600_000_000 <= exp_val <= 4_000_000_000 and now_epoch >= (exp_val - 25):
+                        return True
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return False
+
+
 class StreamPrefetcher:
     """
     Background worker that pre-sniffs upcoming episode media streams (.m3u8)
@@ -3023,6 +3090,7 @@ class StreamPrefetcher:
                     pf_kwargs.pop("cancel_event", None)
                     sniff_res = sniff_stream(target_url, **pf_kwargs)
                 if sniff_res and sniff_res.get('stream_url') and not self.stop_event.is_set():
+                    sniff_res['_cached_at'] = time.monotonic()
                     with _STREAM_CACHE_LOCK:
                         _STREAM_CACHE[target_url] = sniff_res
                         _STREAM_CACHE_COND.notify_all()
@@ -3091,6 +3159,9 @@ def _execute_stream_sniff(
                         _STREAM_CACHE_COND.wait(timeout=min(0.5, remaining))
                     sniff_result = _STREAM_CACHE.pop(url, None)
                     _STREAM_CACHE_COND.notify_all()
+
+        if sniff_result and _is_sniffed_entry_stale(sniff_result):
+            sniff_result = None
 
         if cancel_event and cancel_event.is_set():
             return None
@@ -3227,6 +3298,9 @@ def _execute_stream_sniff(
                 _mkv_fallback_attempted=_mkv_fallback_attempted,
                 audio_pref=audio_pref,
                 _fallback_depth=_fallback_depth,
+                _orig_referer=referer,
+                _orig_custom_headers=custom_headers,
+                _orig_source_address=source_address,
             )
         else:
             safe_print(f"⚠️  [Thread {thread_id}] Universal Sniffer could not find an active stream on this page.")
@@ -3256,7 +3330,7 @@ def _is_stream_manifest_url(url: str) -> bool:
     )
 
 
-_MAX_FALLBACK_DEPTH = 6
+_MAX_FALLBACK_DEPTH = 8
 
 
 def download_single_video(
@@ -3284,8 +3358,12 @@ def download_single_video(
     _subtitle_fallback_attempted: bool = False,
     _mkv_fallback_attempted: bool = False,
     _curl_cffi_relay_attempted: bool = False,
+    _origin_ref_fallback_attempted: bool = False,
     audio_pref: str = "sub",
     _fallback_depth: int = 0,
+    _orig_referer: Optional[str] = None,
+    _orig_custom_headers: Optional[Dict[str, str]] = None,
+    _orig_source_address: Optional[str] = None,
 ) -> dict:
     """
     Download a single video, playlist, or channel from YouTube or any supported site.
@@ -3363,8 +3441,12 @@ def download_single_video(
             '_subtitle_fallback_attempted': _subtitle_fallback_attempted,
             '_mkv_fallback_attempted': _mkv_fallback_attempted,
             '_curl_cffi_relay_attempted': _curl_cffi_relay_attempted,
+            '_origin_ref_fallback_attempted': _origin_ref_fallback_attempted,
             'audio_pref': audio_pref,
             '_fallback_depth': _fallback_depth + 1,
+            '_orig_referer': _orig_referer,
+            '_orig_custom_headers': _orig_custom_headers,
+            '_orig_source_address': _orig_source_address,
         }
         params.update(overrides)
         return download_single_video(**params)
@@ -4161,6 +4243,25 @@ def download_single_video(
                 or ("403" in err_str and "Forbidden" in err_str)
             )
             if is_cf_or_403 and (_auto_sniffed or _is_stream_manifest_url(url)):
+                if not _origin_ref_fallback_attempted:
+                    hdr_ref = next(
+                        (v for k, v in (custom_headers or {}).items() if k.lower() == 'referer' and v),
+                        None,
+                    )
+                    origin_ref = _to_origin_referer(referer) or _to_origin_referer(hdr_ref)
+                    if origin_ref:
+                        clean_hdrs = dict(custom_headers or {})
+                        for k in list(clean_hdrs.keys()):
+                            if k.lower() in ('referer', 'origin'):
+                                del clean_hdrs[k]
+                        clean_hdrs['referer'] = origin_ref
+                        clean_hdrs['origin'] = origin_ref.rstrip('/')
+                        print(f"\n🔄 [Thread {thread_id}] HTTP 403/Cloudflare detected. Retrying with origin-only Referer ({origin_ref})...")
+                        return _recurse_with(
+                            referer=origin_ref,
+                            custom_headers=clean_hdrs,
+                            _origin_ref_fallback_attempted=True,
+                        )
                 if _auto_sniffed and not source_address:
                     print(f"\n🔄 [Thread {thread_id}] HTTP 403/Cloudflare detected on streaming CDN. Retrying with IPv4 socket binding...")
                     return _recurse_with(_auto_sniffed=True, source_address='0.0.0.0')
@@ -4177,10 +4278,10 @@ def download_single_video(
                         max_resolution=max_resolution,
                         cookie_file=cookie_file,
                         cookies_from_browser=cookies_from_browser,
-                        referer=referer,
-                        custom_headers=custom_headers,
+                        referer=_orig_referer,
+                        custom_headers=_orig_custom_headers,
                         custom_title=custom_title,
-                        source_address=source_address,
+                        source_address=_orig_source_address,
                         max_workers=max_workers,
                         embed_subtitles=embed_subtitles,
                         progress_callback=progress_callback,
@@ -4428,7 +4529,7 @@ def download_content(
 
     prefetcher = None
     if len(urls) > 1 and is_sniffer_available() and not is_native_batch:
-        prefetcher = StreamPrefetcher(urls, max_workers=effective_workers, buffer_size=2, browser_mode=browser_mode, audio_pref=audio_pref)
+        prefetcher = StreamPrefetcher(urls, max_workers=effective_workers, buffer_size=1, browser_mode=browser_mode, audio_pref=audio_pref)
         prefetcher.start()
 
     try:

@@ -159,6 +159,26 @@ def _classify_stream_url(url: str) -> Optional[int]:
     return None
 
 
+def _origin_referer_for_cross_origin(stream_url: str, source_url: str) -> str:
+    """
+    Return origin-only Referer (e.g. 'https://embed.host/') when stream_url is cross-origin
+    relative to source_url, matching Chromium's strict-origin-when-cross-origin default.
+    """
+    if not source_url:
+        return source_url
+    try:
+        from urllib.parse import urlparse
+        ps = urlparse(stream_url or "")
+        pr = urlparse(source_url)
+        s_host = (ps.netloc or "").split(":")[0].lower()
+        r_host = (pr.netloc or "").split(":")[0].lower()
+        if s_host and r_host and s_host != r_host:
+            return f"{pr.scheme or 'https'}://{pr.netloc}/"
+    except Exception:
+        pass
+    return source_url
+
+
 def _extract_streams_from_json(
     data: Any,
     referer: str,
@@ -180,11 +200,20 @@ def _extract_streams_from_json(
                         prio = 2
                     if prio is not None and v not in seen:
                         seen.add(v)
+                        eff_ref = _origin_referer_for_cross_origin(v, referer)
+                        cand_hdrs = {
+                            hk: hv for hk, hv in (headers or {}).items()
+                            if hk.lower() not in ("referer", "origin", "x-requested-with", "content-type", "content-length")
+                        }
+                        if eff_ref:
+                            cand_hdrs["referer"] = eff_ref
+                        cand_hdrs = _sanitize_captured_headers(cand_hdrs, referer=eff_ref)
                         found.append({
                             "url": v,
                             "priority": prio,
-                            "referer": referer,
-                            "headers": headers,
+                            "referer": eff_ref,
+                            "headers": cand_hdrs,
+                            "from_network": False,
                         })
                 elif isinstance(v, (dict, list)):
                     _walk(v, hint_hls=is_hls_hint or kl in ("sources", "streams", "hls", "files"))
@@ -1183,7 +1212,7 @@ def sniff_stream(
     cloudflare_challenge_seen = False
 
     acquired = False
-    sem_deadline = time.monotonic() + max(30.0, float(timeout))
+    sem_deadline = time.monotonic() + max(60.0, float(timeout) * 2.0)
     while time.monotonic() < sem_deadline:
         if cancel_event and cancel_event.is_set():
             return None
@@ -1344,14 +1373,25 @@ def sniff_stream(
                             "default": (lang == "en"),
                         })
 
-                    if stream_priority is not None and not any(s["url"] == req_url for s in captured_streams):
+                    if stream_priority is not None:
                         headers = _sanitize_captured_headers(dict(request.headers))
-                        captured_streams.append({
-                            "url": req_url,
-                            "priority": stream_priority,
-                            "referer": headers.get("referer"),
-                            "headers": headers,
-                        })
+                        net_ref = headers.get("referer") or headers.get("Referer")
+                        existing_req = next((s for s in captured_streams if s["url"] == req_url), None)
+                        if existing_req:
+                            if not existing_req.get("from_network"):
+                                existing_req["headers"] = headers
+                                if net_ref:
+                                    existing_req["referer"] = net_ref
+                                existing_req["from_network"] = True
+                                existing_req["priority"] = min(existing_req["priority"], stream_priority)
+                        else:
+                            captured_streams.append({
+                                "url": req_url,
+                                "priority": stream_priority,
+                                "referer": net_ref,
+                                "headers": headers,
+                                "from_network": True,
+                            })
 
                 page.on("request", handle_request)
 
@@ -1397,17 +1437,22 @@ def sniff_stream(
                                     is_master = ("#EXT-X-STREAM-INF" in body) or ("<MPD" in stripped[:400])
                                     priority = 1 if is_master else 2
                                     existing_stream = next((s for s in captured_streams if s["url"] == raw_url), None)
+                                    net_ref = req_headers.get("referer") or req_headers.get("Referer")
                                     if existing_stream:
                                         existing_stream.setdefault("manifest_text", body)
                                         if req_headers:
                                             existing_stream["headers"] = req_headers
+                                        if net_ref:
+                                            existing_stream["referer"] = net_ref
+                                        existing_stream["from_network"] = True
                                     else:
                                         captured_streams.append({
                                             "url": raw_url,
                                             "priority": priority,
-                                            "referer": req_headers.get("referer"),
+                                            "referer": net_ref,
                                             "headers": req_headers,
                                             "manifest_text": body,
+                                            "from_network": True,
                                         })
                                     if "#EXT-X-MEDIA" in body:
                                         for m_sub in _extract_subtitles_from_m3u8(
@@ -1581,11 +1626,14 @@ def sniff_stream(
                                 p_data = json.loads(xored.decode('utf-8'))
                                 p_src = p_data.get("src")
                                 if p_src and not any(s["url"] == p_src for s in captured_streams):
+                                    p_ref = _origin_referer_for_cross_origin(p_src, frame.url)
+                                    p_hdrs = _sanitize_captured_headers({"referer": p_ref}, referer=p_ref)
                                     captured_streams.append({
                                         "url": p_src,
                                         "priority": 1,
-                                        "referer": frame.url,
-                                        "headers": frame_headers,
+                                        "referer": p_ref,
+                                        "headers": p_hdrs,
+                                        "from_network": False,
                                     })
                                 if include_subtitles:
                                     for sub in p_data.get("subtitles") or []:
@@ -1681,22 +1729,28 @@ def sniff_stream(
                                 for st_url in dom_info.get("streams") or []:
                                     prio = _classify_stream_url(st_url)
                                     if prio is not None and not any(s["url"] == st_url for s in captured_streams):
+                                        st_ref = _origin_referer_for_cross_origin(st_url, frame.url)
+                                        st_hdrs = _sanitize_captured_headers({"referer": st_ref}, referer=st_ref)
                                         captured_streams.append({
                                             "url": st_url,
                                             "priority": prio,
-                                            "referer": frame.url,
-                                            "headers": frame_headers,
+                                            "referer": st_ref,
+                                            "headers": st_hdrs,
+                                            "from_network": False,
                                         })
                                 script_text = dom_info.get("scriptText") or ""
                                 if script_text:
                                     for match_url in _STREAM_URL_RE.findall(script_text):
                                         prio = _classify_stream_url(match_url)
                                         if prio is not None and not any(s["url"] == match_url for s in captured_streams):
+                                            m_ref = _origin_referer_for_cross_origin(match_url, frame.url)
+                                            m_hdrs = _sanitize_captured_headers({"referer": m_ref}, referer=m_ref)
                                             captured_streams.append({
                                                 "url": match_url,
                                                 "priority": prio,
-                                                "referer": frame.url,
-                                                "headers": frame_headers,
+                                                "referer": m_ref,
+                                                "headers": m_hdrs,
+                                                "from_network": False,
                                             })
                                 if include_subtitles:
                                     for tr in dom_info.get("tracks") or []:
@@ -1729,12 +1783,15 @@ def sniff_stream(
                     has_variant = any(s["priority"] <= 2 for s in captured_streams)
 
                     if has_master:
-                        if captured_subtitles:
+                        has_network_master = any(s["priority"] <= 1 and s.get("from_network") for s in captured_streams)
+                        if has_network_master and captured_subtitles:
                             break
-                        for _ in range(4):
+                        wait_iters = 4 if has_network_master else 5
+                        for _ in range(wait_iters):
                             if (cancel_event and cancel_event.is_set()) or not _safe_wait(500):
                                 break
-                            if captured_subtitles:
+                            has_network_master = any(s["priority"] <= 1 and s.get("from_network") for s in captured_streams)
+                            if has_network_master and captured_subtitles:
                                 break
                         break
 
@@ -1891,8 +1948,8 @@ def sniff_stream(
     captured_streams.sort(key=lambda s: s["priority"])
     chosen = captured_streams[0]
     stream_url = chosen["url"]
-    eff_ref = chosen.get("referer") or page_url
-    eff_hdrs = _sanitize_captured_headers(chosen.get("headers"), referer=eff_ref)
+    eff_hdrs = _sanitize_captured_headers(chosen.get("headers"), referer=chosen.get("referer") or page_url)
+    eff_ref = eff_hdrs.get("referer") or eff_hdrs.get("Referer") or chosen.get("referer") or page_url
     if chosen.get("manifest_text") and "#EXT-X-MEDIA" in chosen["manifest_text"]:
         for m_sub in _extract_subtitles_from_m3u8(chosen["manifest_text"], stream_url, eff_ref, eff_hdrs):
             _merge_subtitle_entry(captured_subtitles, m_sub)

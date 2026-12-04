@@ -322,6 +322,131 @@ class TestLoopAndStallPrevention(unittest.TestCase):
             self.assertIn("aac_adtstoasc", cmd)
             self.assertTrue(os.path.isfile(os.path.join(tmpdir, "Toradora! Episode 1.en.srt")))
 
+    def test_cross_origin_referer_normalized_in_json_stream_extraction(self):
+        """Cross-origin streams from JSON APIs get origin-only Referer and stripped XHR headers."""
+        full_iframe = "https://megaplay.buzz/stream/s-2/19682/sub?autostart=false&asi=0"
+        xhr_hdrs = {
+            "referer": full_iframe,
+            "x-requested-with": "XMLHttpRequest",
+            "user-agent": "Mozilla/5.0 HeadlessChrome/131.0.0.0 Safari/537.36",
+        }
+        payload = {"sources": [{"file": "https://fetch.nexabloom.top/anime/abc/master.m3u8?t=sub", "type": "hls"}]}
+        found = stream_sniffer._extract_streams_from_json(payload, full_iframe, xhr_hdrs)
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0]["referer"], "https://megaplay.buzz/")
+        self.assertEqual(found[0]["headers"]["referer"], "https://megaplay.buzz/")
+        self.assertEqual(found[0]["headers"]["origin"], "https://megaplay.buzz")
+        self.assertNotIn("x-requested-with", found[0]["headers"])
+        self.assertFalse(found[0]["from_network"])
+
+    def test_stale_prefetched_stream_is_discarded_and_resniffed(self):
+        """_execute_stream_sniff discards stale/expired _STREAM_CACHE entries and sniffs fresh."""
+        import base64
+        expired_ts = int(time.time()) - 5
+        tok_head = base64.urlsafe_b64encode(f"{expired_ts}|abc".encode("utf-8")).decode("ascii").rstrip("=")
+        stale_url = f"https://fetch.nexabloom.top/anime/abc/master.m3u8?token={tok_head}.sig"
+        fresh_url = "https://fetch.nexabloom.top/anime/abc/master.m3u8?t=sub"
+        page_url = "https://hianime.dk/watch/show-1?ep=100"
+
+        self.assertTrue(download._is_sniffed_entry_stale({"stream_url": stale_url, "_cached_at": time.monotonic()}))
+        self.assertTrue(download._is_sniffed_entry_stale({"stream_url": fresh_url, "_cached_at": time.monotonic() - 60.0}))
+        self.assertFalse(download._is_sniffed_entry_stale({"stream_url": fresh_url, "_cached_at": time.monotonic()}))
+
+        with download._STREAM_CACHE_LOCK:
+            download._STREAM_CACHE.clear()
+            download._STREAM_CACHE[page_url] = {
+                "stream_url": stale_url,
+                "_cached_at": time.monotonic(),
+            }
+
+        try:
+            with patch("download.is_sniffer_available", return_value=True), \
+                 patch("download.sniff_stream", return_value={"stream_url": fresh_url, "referer": "https://megaplay.buzz/", "headers": {"referer": "https://megaplay.buzz/"}}) as mock_sniff, \
+                 patch("download.download_single_video", return_value={"success": True, "count": 1}) as mock_dl:
+                res = download._execute_stream_sniff(page_url, "downloads", thread_id=1)
+            self.assertTrue(res["success"])
+            mock_sniff.assert_called_once()
+            self.assertEqual(mock_dl.call_args.kwargs["url"], fresh_url)
+        finally:
+            with download._STREAM_CACHE_LOCK:
+                download._STREAM_CACHE.clear()
+
+    def test_origin_referer_403_recovery_and_clean_resniff(self):
+        """403 on full-path Referer retries with origin-only Referer, and re-sniff drops poisoned stream headers."""
+        seen_referers = []
+
+        class FakeYdl:
+            def __init__(self, opts):
+                seen_referers.append(opts.get("referer"))
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def add_post_processor(self, *args, **kwargs):
+                pass
+            def extract_info(self, url, download=True):
+                if len(seen_referers) == 1:
+                    raise Exception("HTTP Error 403: Forbidden")
+                return {
+                    "_type": "video",
+                    "title": "Episode 3",
+                    "requested_downloads": [{"filepath": "downloads/Episode 3.mp4"}],
+                }
+
+        with patch("download.get_url_info", return_value=("video", {"id": "ep3", "title": "Episode 3"})), \
+             patch("download.YoutubeDL", FakeYdl), \
+             patch("download.has_subtitle_stream", return_value=True):
+            res = download.download_single_video(
+                "https://fetch.nexabloom.top/anime/abc/master.m3u8",
+                "downloads",
+                referer="https://megaplay.buzz/stream/s-2/19682/sub?autostart=false",
+                custom_headers={"referer": "https://megaplay.buzz/stream/s-2/19682/sub?autostart=false"},
+                _auto_sniffed=True,
+                embed_subtitles=False,
+            )
+
+        self.assertTrue(res["success"])
+        self.assertEqual(seen_referers, [
+            "https://megaplay.buzz/stream/s-2/19682/sub?autostart=false",
+            "https://megaplay.buzz/",
+        ])
+
+        # Verify re-sniff passes clean _orig_* values instead of poisoned stream headers
+        class Always403Ydl:
+            def __init__(self, opts):
+                pass
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def add_post_processor(self, *args, **kwargs):
+                pass
+            def extract_info(self, url, download=True):
+                raise Exception("HTTP Error 403: Forbidden")
+
+        with patch("download.get_url_info", return_value=("video", {"id": "ep3", "title": "Episode 3"})), \
+             patch("download.YoutubeDL", Always403Ydl), \
+             patch("download._is_curl_cffi_available", return_value=False), \
+             patch("download.is_sniffer_available", return_value=True), \
+             patch("download._execute_stream_sniff", return_value={"success": True, "count": 1}) as mock_resniff:
+            res2 = download.download_single_video(
+                "https://fetch.nexabloom.top/anime/abc/master.m3u8",
+                "downloads",
+                referer="https://megaplay.buzz/",
+                custom_headers={"referer": "https://megaplay.buzz/", "origin": "https://megaplay.buzz"},
+                _auto_sniffed=True,
+                _origin_page_url="https://hianime.dk/watch/show-1?ep=100",
+                _orig_referer=None,
+                _orig_custom_headers=None,
+                _orig_source_address=None,
+                embed_subtitles=False,
+            )
+        self.assertTrue(res2["success"])
+        mock_resniff.assert_called_once()
+        self.assertIsNone(mock_resniff.call_args.kwargs["referer"])
+        self.assertIsNone(mock_resniff.call_args.kwargs["custom_headers"])
+        self.assertIsNone(mock_resniff.call_args.kwargs["source_address"])
+
 
 if __name__ == "__main__":
     unittest.main()
