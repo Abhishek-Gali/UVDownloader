@@ -36,9 +36,13 @@ class EpisodePattern:
     main_series_title: Optional[str] = None
     lead_without_season: Optional[str] = None
     season_match: Optional[dict] = None
+    episode_urls_map: Optional[dict] = None
+    has_opaque_episode_id: bool = False
 
     def format_url(self, episode_num: int) -> str:
         """Generate URL for a specific episode number while preserving padding and query params."""
+        if self.episode_urls_map and episode_num in self.episode_urls_map:
+            return self.episode_urls_map[episode_num]
         from urllib.parse import urlencode
         formatted_num = f"{episode_num:0{self.padding}d}" if self.padding > 1 else str(episode_num)
         if self.query_param_key and self.query_params is not None:
@@ -267,9 +271,11 @@ def detect_episode_pattern(url: str) -> Optional[EpisodePattern]:
                 break
 
         if episode_key or season_key:
+            is_opaque_id = False
             if episode_key:
                 num_str = qs[episode_key][0]
-                current_ep = int(num_str) if len(num_str) <= 4 else 1
+                is_opaque_id = len(num_str) > 4
+                current_ep = int(num_str) if not is_opaque_id else 1
                 padding = len(num_str) if num_str.startswith('0') else 1
             else:
                 # Season specified without episode -> default to episode 1
@@ -299,7 +305,8 @@ def detect_episode_pattern(url: str) -> Optional[EpisodePattern]:
                 query_params=qs,
                 season_number=season_num,
                 main_series_title=base_title,
-                lead_without_season=path
+                lead_without_season=path,
+                has_opaque_episode_id=is_opaque_id,
             )
 
     # Pattern 2: Explicit episode keyword in path (episode-9, ep-09, ep9, e09, s01e02, 1x02)
@@ -1179,6 +1186,197 @@ def check_episode_exists(
         return False
 
 
+def _extract_hianime_anime_id(url: str) -> Optional[str]:
+    """Extract the trailing numeric anime ID from a HiAnime/AniWatch/Zoro watch URL."""
+    if not url:
+        return None
+    p = urlparse(url)
+    m = re.search(r'-(\d+)/?$', p.path or '')
+    return m.group(1) if m else None
+
+
+def _parse_hianime_episode_list_html(
+    ep_html: str,
+    base_url: str,
+    current_ep_id: Optional[str] = None,
+) -> Tuple[dict, dict, Optional[int]]:
+    """Parse HiAnime /ajax/v2/episode/list HTML into (ep_urls_map, ep_titles_map, matched_current_ep)."""
+    import html as html_lib
+    from urllib.parse import urljoin
+
+    ep_urls: dict = {}
+    ep_titles: dict = {}
+    matched_curr: Optional[int] = None
+    if not ep_html:
+        return ep_urls, ep_titles, matched_curr
+
+    unescaped = html_lib.unescape(ep_html)
+    for tag_m in re.finditer(r'<a\b([^>]+class=["\'][^"\']*ep-item[^"\']*["\'][^>]*)>(.*?)</a>', unescaped, re.S | re.I):
+        attrs_str, inner = tag_m.group(1), tag_m.group(2)
+        num_m = re.search(r'\bdata-number=["\'](\d+)["\']', attrs_str, re.I)
+        if not num_m:
+            continue
+        ep_num = int(num_m.group(1))
+        href_m = re.search(r'\bhref=["\']([^"\']+)["\']', attrs_str, re.I)
+        id_m = re.search(r'\bdata-id=["\'](\d+)["\']', attrs_str, re.I)
+
+        if href_m:
+            ep_url = urljoin(base_url, href_m.group(1).strip())
+        elif id_m:
+            p_base = urlparse(base_url)
+            ep_url = urlunparse(p_base._replace(query=f"ep={id_m.group(1)}"))
+        else:
+            continue
+
+        ep_urls[ep_num] = ep_url
+        if current_ep_id and ((id_m and id_m.group(1) == current_ep_id) or f"ep={current_ep_id}" in ep_url):
+            matched_curr = ep_num
+
+        title_m = re.search(r'\btitle=["\']([^"\']+)["\']', attrs_str, re.I)
+        if title_m:
+            t = title_m.group(1).strip()
+        else:
+            name_m = re.search(r'class=["\'][^"\']*ep-name[^"\']*["\'][^>]*>([^<]+)<', inner, re.I)
+            t = name_m.group(1).strip() if name_m else ""
+        if t and t.lower() != f"episode {ep_num}":
+            ep_titles[ep_num] = t
+
+    return ep_urls, ep_titles, matched_curr
+
+
+def _fetch_hianime_episodes(
+    pattern: EpisodePattern,
+    html: Optional[str] = None,
+    cancel_event: Optional[threading.Event] = None,
+) -> Optional[Tuple[int, int, dict]]:
+    """Fetch real episode IDs, URLs, and titles for HiAnime/AniWatch opaque ?ep=<id> URLs."""
+    if cancel_event and cancel_event.is_set():
+        return None
+    anime_id = _extract_hianime_anime_id(pattern.original_url)
+    if not anime_id:
+        return None
+
+    current_ep_id = None
+    if pattern.query_params and pattern.query_param_key in pattern.query_params:
+        current_ep_id = pattern.query_params[pattern.query_param_key][0]
+
+    # 1. Check if page HTML already contains rendered .ep-item links
+    if html and 'ep-item' in html and 'data-number' in html:
+        ep_urls, ep_titles, matched_curr = _parse_hianime_episode_list_html(html, pattern.original_url, current_ep_id)
+        if ep_urls:
+            pattern.episode_urls_map = ep_urls
+            if matched_curr is not None:
+                pattern.current_episode = matched_curr
+            return min(ep_urls), max(ep_urls), ep_titles
+
+    # 2. Fetch /ajax/v2/episode/list/<anime_id>
+    p = urlparse(pattern.original_url)
+    ajax_url = f"{p.scheme}://{p.netloc}/ajax/v2/episode/list/{anime_id}"
+    req_headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        ),
+        "Accept": "application/json, text/javascript, */*; q=0.01",
+        "X-Requested-With": "XMLHttpRequest",
+        "Referer": pattern.original_url,
+    }
+
+    ep_html = None
+    try:
+        from curl_cffi import requests as c_requests
+        from curl_cffi.curl import CurlOpt
+        _load_domain_cookies()
+        domain = (p.netloc or '').split(':')[0].lower()
+        c_opts = {}
+        doh_ip = resolve_doh_ip(domain)
+        if doh_ip:
+            c_opts[CurlOpt.RESOLVE] = [f"{domain}:443:{doh_ip}"]
+        with _DOH_LOCK:
+            cookies = dict(_domain_cookies.get(domain, {}))
+        resp = c_requests.get(
+            ajax_url, headers=req_headers, cookies=cookies, impersonate="chrome", timeout=8.0, curl_options=c_opts
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            if isinstance(data, dict):
+                ep_html = data.get("html") or ""
+    except Exception:
+        ep_html = None
+
+    if not ep_html:
+        try:
+            import urllib.request
+            import json as json_mod
+            req = urllib.request.Request(ajax_url, headers=req_headers)
+            with urllib.request.urlopen(req, timeout=8.0) as r:
+                if r.status == 200:
+                    data = json_mod.loads(r.read().decode("utf-8", errors="replace"))
+                    if isinstance(data, dict):
+                        ep_html = data.get("html") or ""
+        except Exception:
+            ep_html = None
+
+    if ep_html:
+        ep_urls, ep_titles, matched_curr = _parse_hianime_episode_list_html(ep_html, pattern.original_url, current_ep_id)
+        if ep_urls:
+            pattern.episode_urls_map = ep_urls
+            if matched_curr is not None:
+                pattern.current_episode = matched_curr
+            return min(ep_urls), max(ep_urls), ep_titles
+
+    return None
+
+
+def _extract_hianime_seasons(html: str, current_url: str) -> List[Tuple[int, str, str, bool]]:
+    """
+    Extract sibling seasons from HiAnime's 'More Seasons' (.os-list / .os-item) section.
+    Returns list of (season_num, season_label, watch_url, is_active).
+    """
+    if not html or 'os-item' not in html:
+        return []
+    import html as html_lib
+    from urllib.parse import urljoin
+
+    unescaped = html_lib.unescape(html)
+    seasons: List[Tuple[int, str, str, bool]] = []
+    seen_urls: set = set()
+    season_idx = 1
+
+    for tag_m in re.finditer(r'<a\b([^>]+class=["\'][^"\']*os-item[^"\']*["\'][^>]*)>(.*?)</a>', unescaped, re.S | re.I):
+        attrs_str, inner = tag_m.group(1), tag_m.group(2)
+        href_m = re.search(r'\bhref=["\']([^"\']+)["\']', attrs_str, re.I)
+        if not href_m:
+            continue
+        raw_href = href_m.group(1).strip()
+        abs_url = urljoin(current_url, raw_href)
+        p_abs = urlparse(abs_url)
+        if not p_abs.path.startswith('/watch/'):
+            abs_url = urlunparse(p_abs._replace(path='/watch' + p_abs.path))
+        if abs_url in seen_urls:
+            continue
+        seen_urls.add(abs_url)
+
+        title_m = re.search(r'\btitle=["\']([^"\']+)["\']', attrs_str, re.I)
+        label_txt = (title_m.group(1) if title_m else re.sub(r'<[^>]+>', ' ', inner)).strip()
+        label_txt = re.sub(r'\s+', ' ', label_txt)
+        is_active = bool(re.search(r'\bactive\b', attrs_str, re.I))
+
+        # Skip movies/specials if explicitly labeled as non-season, or number seasons cleanly
+        if re.search(r'\b(?:movie|film|ova|ona|special)\b', label_txt, re.I) and not re.search(r'\bseason\b', label_txt, re.I):
+            continue
+
+        m_snum = re.search(r'(?:season\s*(\d+)|(\d+)(?:st|nd|rd|th)\s*season)', label_txt, re.I)
+        if m_snum:
+            s_num = int(m_snum.group(1) or m_snum.group(2))
+        else:
+            s_num = season_idx
+        season_idx = max(season_idx + 1, s_num + 1)
+        seasons.append((s_num, f"Season {s_num}", abs_url, is_active))
+
+    return seasons
+
+
 def probe_series_range(
     pattern: EpisodePattern,
     max_forward: int = 50,
@@ -1194,6 +1392,24 @@ def probe_series_range(
     ep_titles = {}
     if cancel_event and cancel_event.is_set():
         return (current, current, ep_titles) if return_titles else (current, current)
+
+    # Step 0: Opaque-ID anime portals (e.g. HiAnime ?ep=72122) — fetch real episode list via AJAX/DOM
+    if pattern.has_opaque_episode_id:
+        try:
+            if not html:
+                html = fetch_page_html(pattern.original_url, cancel_event=cancel_event) if cancel_event else fetch_page_html(pattern.original_url)
+            hi_res = _fetch_hianime_episodes(pattern, html=html, cancel_event=cancel_event)
+            if hi_res:
+                hi_min, hi_max, hi_titles = hi_res
+                if return_titles:
+                    return hi_min, hi_max, hi_titles
+                return hi_min, hi_max
+        except Exception:
+            pass
+        # Never blindly probe ?ep=0..51 on an opaque database-ID URL
+        if return_titles:
+            return current, current, ep_titles
+        return current, current
 
     # Step 1: Attempt to extract episode links directly from the series page
     try:
@@ -1417,6 +1633,64 @@ def probe_all_seasons(
             episode_titles=curr_titles
         )
     }
+
+    # 2b. Opaque-ID portals (e.g. HiAnime ?ep=72122): discover sibling seasons from .os-item, never probe ?s=2
+    if pattern.has_opaque_episode_id:
+        if html:
+            hi_seasons = _extract_hianime_seasons(html, pattern.original_url)
+            for s_num, s_label, s_url, is_active in hi_seasons:
+                if cancel_event and cancel_event.is_set():
+                    break
+                if is_active:
+                    if s_num != curr_season_num and curr_season_num in seasons_dict:
+                        curr_info = seasons_dict.pop(curr_season_num)
+                        curr_info.season_number = s_num
+                        curr_info.season_title = s_label
+                        curr_season_num = s_num
+                        seasons_dict[s_num] = curr_info
+                    continue
+                if s_num in seasons_dict:
+                    continue
+                s_pat = detect_episode_pattern(s_url + ("?ep=00000" if "?" not in s_url else ""))
+                if not s_pat:
+                    from urllib.parse import urlparse as _up
+                    s_pat = EpisodePattern(
+                        original_url=s_url,
+                        current_episode=1,
+                        padding=1,
+                        series_title=f"{effective_main_title} {s_label}",
+                        lead_path=_up(s_url).path,
+                        prefix="",
+                        suffix="",
+                        parsed_url=_up(s_url),
+                        query_param_key="ep",
+                        query_params={"ep": ["1"]},
+                        season_number=s_num,
+                        main_series_title=effective_main_title,
+                        lead_without_season=_up(s_url).path,
+                        has_opaque_episode_id=True,
+                    )
+                else:
+                    s_pat.original_url = s_url
+                    s_pat.season_number = s_num
+                    s_pat.has_opaque_episode_id = True
+                s_min, s_max, s_titles = _safe_probe(s_pat)
+                if s_pat.episode_urls_map:
+                    seasons_dict[s_num] = SeasonInfo(
+                        season_number=s_num,
+                        season_title=s_label,
+                        pattern=s_pat,
+                        min_episode=s_min,
+                        max_episode=s_max,
+                        episode_titles=s_titles,
+                    )
+        sorted_seasons = [seasons_dict[k] for k in sorted(seasons_dict.keys())]
+        return MultiSeasonSeries(
+            main_title=effective_main_title,
+            current_season_number=curr_season_num,
+            seasons=sorted_seasons,
+            poster_url=poster_url,
+        )
 
     # 3. Extract other seasons discovered directly from page content
     discovered_seasons = []
