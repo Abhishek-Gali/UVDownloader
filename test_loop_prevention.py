@@ -447,6 +447,57 @@ class TestLoopAndStallPrevention(unittest.TestCase):
         self.assertIsNone(mock_resniff.call_args.kwargs["custom_headers"])
         self.assertIsNone(mock_resniff.call_args.kwargs["source_address"])
 
+    def test_known_sniff_domain_does_not_fallback_to_ytdlp_on_sniffer_none(self):
+        """Known streaming portals must not fall back to yt-dlp's generic extractor when sniffer fails."""
+        import download
+
+        download._known_sniff_domains.add("hianime.dk")
+        with patch("download.is_sniffer_available", return_value=True), \
+             patch("download._execute_stream_sniff", return_value=None) as mock_sniff, \
+             patch("download.YoutubeDL") as mock_ydl:
+            res = download.download_single_video(
+                "https://hianime.dk/watch/the-quintessential-quintuplets-4796?ep=72123",
+                "downloads",
+                thread_id=2,
+            )
+
+        self.assertFalse(res["success"])
+        self.assertIn("hianime.dk", res["message"])
+        mock_sniff.assert_called_once()
+        mock_ydl.assert_not_called()
+
+    def test_stream_prefetcher_passes_is_prefetch_and_cookie_file(self):
+        """StreamPrefetcher forwards is_prefetch=True and cookie_file to sniff_stream."""
+        import download
+
+        captured_calls = []
+
+        def fake_sniff(url, **kwargs):
+            captured_calls.append((url, kwargs))
+            return {"stream_url": "https://cdn.example.com/master.m3u8"}
+
+        pf = download.StreamPrefetcher(
+            [
+                "https://hianime.dk/watch/show-1?ep=1",
+                "https://hianime.dk/watch/show-1?ep=2",
+            ],
+            max_workers=1,
+            buffer_size=1,
+            cookie_file="cookies.txt",
+        )
+        with patch("download.is_sniffer_available", return_value=True), \
+             patch("download.sniff_stream", side_effect=fake_sniff), \
+             patch("download.time.sleep"):
+            pf.start()
+            if pf.thread:
+                pf.thread.join(timeout=5.0)
+            pf.stop()
+
+        self.assertEqual(len(captured_calls), 1)
+        self.assertEqual(captured_calls[0][0], "https://hianime.dk/watch/show-1?ep=2")
+        self.assertTrue(captured_calls[0][1].get("is_prefetch"))
+        self.assertEqual(captured_calls[0][1].get("cookie_file"), "cookies.txt")
+
 
 if __name__ == "__main__":
     unittest.main()

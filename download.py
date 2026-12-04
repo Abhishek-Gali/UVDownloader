@@ -3004,7 +3004,7 @@ class StreamPrefetcher:
     Background worker that pre-sniffs upcoming episode media streams (.m3u8)
     and English subtitles ahead of time, eliminating inter-episode sniffer latency (Plan B).
     """
-    def __init__(self, items: List[Any], max_workers: int = 1, buffer_size: int = 2, browser_mode: str = "auto", audio_pref: str = "sub"):
+    def __init__(self, items: List[Any], max_workers: int = 1, buffer_size: int = 2, browser_mode: str = "auto", audio_pref: str = "sub", cookie_file: Optional[str] = None):
         self.urls: List[str] = []
         for it in items:
             u = it[0] if isinstance(it, tuple) else it
@@ -3014,6 +3014,7 @@ class StreamPrefetcher:
         self.buffer_size = buffer_size
         self.browser_mode = browser_mode
         self.audio_pref = audio_pref
+        self.cookie_file = cookie_file
         self.stop_event = threading.Event()
         self.thread: Optional[threading.Thread] = None
 
@@ -3079,16 +3080,22 @@ class StreamPrefetcher:
                 break
 
             try:
-                pf_kwargs: Dict[str, Any] = {"timeout": 35, "cancel_event": self.stop_event}
+                pf_kwargs: Dict[str, Any] = {"timeout": 35, "cancel_event": self.stop_event, "is_prefetch": True}
                 if self.browser_mode != "auto":
                     pf_kwargs["browser_mode"] = self.browser_mode
                 if self.audio_pref and self.audio_pref != "sub":
                     pf_kwargs["audio_pref"] = self.audio_pref
+                if self.cookie_file:
+                    pf_kwargs["cookie_file"] = self.cookie_file
                 try:
                     sniff_res = sniff_stream(target_url, **pf_kwargs)
                 except TypeError:
+                    pf_kwargs.pop("is_prefetch", None)
                     pf_kwargs.pop("cancel_event", None)
-                    sniff_res = sniff_stream(target_url, **pf_kwargs)
+                    try:
+                        sniff_res = sniff_stream(target_url, **pf_kwargs)
+                    except TypeError:
+                        sniff_res = sniff_stream(target_url)
                 if sniff_res and sniff_res.get('stream_url') and not self.stop_event.is_set():
                     sniff_res['_cached_at'] = time.monotonic()
                     with _STREAM_CACHE_LOCK:
@@ -3489,6 +3496,12 @@ def download_single_video(
         )
         if sniffed_res is not None:
             return sniffed_res
+        return {
+            'url': url,
+            'success': False,
+            'count': 0,
+            'message': f"❌ [Thread {thread_id}] Could not extract an active video stream from '{domain}'.",
+        }
 
     if audio_only:
         format_selector = 'bestaudio/best'
@@ -4535,7 +4548,7 @@ def download_content(
 
     prefetcher = None
     if len(urls) > 1 and is_sniffer_available() and not is_native_batch:
-        prefetcher = StreamPrefetcher(urls, max_workers=effective_workers, buffer_size=1, browser_mode=browser_mode, audio_pref=audio_pref)
+        prefetcher = StreamPrefetcher(urls, max_workers=effective_workers, buffer_size=1, browser_mode=browser_mode, audio_pref=audio_pref, cookie_file=effective_cookie_file)
         prefetcher.start()
 
     try:
@@ -5489,6 +5502,11 @@ if __name__ == "__main__":
                     print(f"🌐 Opening {cookies_from_browser.title()} to let you log in / verify cookies...")
                     if launch_browser(cookies_from_browser, target_url_for_browser):
                         input("⏳ Press Enter once you've logged in (the browser will close automatically)...")
+                        try:
+                            from browser_launcher import close_browser
+                            close_browser(cookies_from_browser, force_kill_all=False)
+                        except Exception:
+                            pass
                 except Exception:
                     pass
 

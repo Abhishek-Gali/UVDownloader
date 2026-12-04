@@ -1150,6 +1150,7 @@ def sniff_stream(
     cookie_file: Optional[str] = None,
     referer: Optional[str] = None,
     audio_pref: str = "sub",
+    is_prefetch: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """
     Extract the underlying .m3u8 / .mpd media stream from any streaming webpage.
@@ -1212,7 +1213,8 @@ def sniff_stream(
     cloudflare_challenge_seen = False
 
     acquired = False
-    sem_deadline = time.monotonic() + max(60.0, float(timeout) * 2.0)
+    sem_wait = 15.0 if is_prefetch else max(120.0, float(timeout) * 4.0)
+    sem_deadline = time.monotonic() + sem_wait
     while time.monotonic() < sem_deadline:
         if cancel_event and cancel_event.is_set():
             return None
@@ -1220,6 +1222,8 @@ def sniff_stream(
             acquired = True
             break
     if not acquired:
+        if not is_prefetch:
+            print("⚠️  Sniffer timed out waiting for another browser session to finish.")
         return None
     try:
         with sync_playwright() as p:
@@ -1509,11 +1513,15 @@ def sniff_stream(
                 page.on("response", handle_response)
 
                 nav_ok = False
+                goto_timeout_ms = min(20000, max(5000, int(timeout * 1000)))
+                overall_goto_deadline = time.time() + max(25.0, float(timeout))
                 for goto_attempt in range(3):
                     if (cancel_event and cancel_event.is_set()) or page.is_closed():
                         break
+                    if time.time() >= overall_goto_deadline:
+                        break
                     try:
-                        goto_kwargs = {"timeout": timeout * 1000, "wait_until": "domcontentloaded"}
+                        goto_kwargs = {"timeout": goto_timeout_ms, "wait_until": "domcontentloaded"}
                         if direct_info and nav_referer:
                             goto_kwargs["referer"] = nav_referer
                         page.goto(nav_url, **goto_kwargs)
@@ -1521,7 +1529,14 @@ def sniff_stream(
                             nav_ok = True
                             break
                     except Exception:
-                        pass
+                        curr_u = ""
+                        try:
+                            curr_u = page.url or ""
+                        except Exception:
+                            pass
+                        if curr_u.startswith(("http://", "https://")) and not curr_u.startswith("chrome-error://"):
+                            nav_ok = True
+                            break
                     if not _safe_wait(1000):
                         break
                 if not nav_ok and not captured_streams:
