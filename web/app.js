@@ -321,10 +321,12 @@ document.addEventListener('DOMContentLoaded', () => {
         probeSeriesUrl(singleUrl, true);
       }, 700);
     } else if (urls.length > 1) {
+      seriesPanel.hidden = true;
+      detectedSeriesPattern = null;
       previewTitleText.textContent = `Batch of ${urls.length} media targets queued`;
       previewUploaderTag.textContent = `targets: ${urls.length}`;
       previewDurationTag.textContent = 'batch';
-      previewTypeTag.textContent = 'multi-queue';
+      previewTypeTag.textContent = 'multi-queue · auto-series';
       previewStatusBadge.textContent = 'batch ready';
       previewStatusBadge.className = 'chip chip-cool';
     } else {

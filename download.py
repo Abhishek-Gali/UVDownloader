@@ -624,12 +624,19 @@ except ImportError:
         return False
 
 try:
-    from series_detector import detect_episode_pattern, detect_series_from_page, probe_series_range, parse_range_string
+    from series_detector import (
+        detect_episode_pattern,
+        detect_series_from_page,
+        probe_series_range,
+        parse_range_string,
+        expand_multilink_series,
+    )
 except ImportError:
     detect_episode_pattern = None
     detect_series_from_page = None
     probe_series_range = None
     parse_range_string = None
+    expand_multilink_series = None
 
 # ext4 and most Linux filesystems cap a single filename at 255 bytes.
 MAX_FILENAME_BYTES = 255
@@ -5316,6 +5323,26 @@ if __name__ == "__main__":
                             print(f"   Range: Episode {min(selected_episodes)} to Episode {max(selected_episodes)}")
                         else:
                             print(f"\n🎬 Selected: Episode {selected_episodes[0]} from '{pattern.series_title}'")
+        elif len(urls) > 1 and expand_multilink_series:
+            print("\n🔍 Multilink mode: Checking each link for series/episodes...")
+            expanded_items, series_summaries = expand_multilink_series(
+                urls,
+                scope="all_seasons",
+                include_subfolders=True,
+            )
+            if series_summaries:
+                summary_lines = [
+                    f"{C_PURPLE}◆ Expanded {len(series_summaries)} series into {len(expanded_items)} total queued target(s):{C_RESET}"
+                ]
+                for s_info in series_summaries:
+                    summary_lines.append(
+                        f"  {C_CYAN}📺 {s_info['series_title']}:{C_RESET} "
+                        f"{s_info['episodes_count']} ep(s) across {s_info['seasons_count']} season(s)"
+                    )
+                print_claude_card("✨ Multilink Series Detected", summary_lines)
+                urls = expanded_items
+            else:
+                print("ℹ️  No series patterns detected in multilink batch; downloading as individual targets.")
 
         referer_input = _get_header_ci(custom_headers, 'Referer')
         if referer_input:
@@ -5344,8 +5371,11 @@ if __name__ == "__main__":
             target_output = sanitize_path(target_base) if target_base else None
 
         audio_pref = "sub"
-        sample_host_for_pref = (urlparse(urls[0][0] if isinstance(urls[0], tuple) else urls[0]).netloc or '').lower()
-        if any(k in sample_host_for_pref for k in ("aniwatch", "hianime", "zoro", "kaido", "9anime", "gogoanime", "anix", "animesuge", "animepahe")):
+        _anime_hosts = ("aniwatch", "hianime", "zoro", "kaido", "9anime", "gogoanime", "anix", "animesuge", "animepahe")
+        if any(
+            any(k in (urlparse(u[0] if isinstance(u, tuple) else u).netloc or '').lower() for k in _anime_hosts)
+            for u in urls
+        ):
             pref_choice = input(
                 "\n🎙️ Audio preference (Sub vs Dub):\n"
                 "  1. SUB (Japanese audio + English subtitles) [default]\n"

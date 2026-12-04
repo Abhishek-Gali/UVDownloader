@@ -60,12 +60,19 @@ from cleanup_downloads import (
 )
 
 try:
-    from series_detector import detect_episode_pattern, detect_series_from_page, probe_series_range, EpisodePattern
+    from series_detector import (
+        detect_episode_pattern,
+        detect_series_from_page,
+        probe_series_range,
+        EpisodePattern,
+        expand_multilink_series,
+    )
 except ImportError:
     detect_episode_pattern = None
     detect_series_from_page = None
     probe_series_range = None
     EpisodePattern = None
+    expand_multilink_series = None
 
 
 def _get_header_ci(headers: Optional[Dict[str, str]], name: str) -> Optional[str]:
@@ -503,6 +510,32 @@ class DownloadWorkerThread(QThread):
 
     def run(self):
         from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        if (
+            len(self.urls) > 1
+            and expand_multilink_series
+            and all(isinstance(u, str) for u in self.urls)
+        ):
+            self.status_signal.emit("Checking multilink targets for series...")
+            try:
+                expanded_items, series_summaries = expand_multilink_series(
+                    self.urls,
+                    scope="all_seasons",
+                    include_subfolders=True,
+                    cancel_event=self.cancel_event,
+                    status_callback=self.status_signal.emit,
+                )
+                if series_summaries and not self.cancel_event.is_set():
+                    self.urls = expanded_items
+                    self.status_signal.emit(
+                        f"Expanded {len(series_summaries)} series into {len(self.urls)} total item(s)"
+                    )
+            except Exception as exc:
+                print(f"Multilink series check note: {exc}")
+
+        if self.cancel_event.is_set():
+            self.finished_signal.emit([])
+            return
 
         total = len(self.urls)
         results = []

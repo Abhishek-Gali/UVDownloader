@@ -790,6 +790,23 @@ def start_download_task(payload: DownloadRequest, background_tasks: BackgroundTa
                 append_system_log(f"Expanded series scope '{payload.series_scope}' to {len(valid_urls)} episode(s)")
         except Exception as exc:
             append_system_log(f"Series expansion note: {exc}")
+    elif len(valid_urls) > 1 and payload.series_scope != "single":
+        try:
+            import series_detector
+            multilink_scope = payload.series_scope if payload.series_scope in ("season", "all_seasons") else "all_seasons"
+            expanded_items, series_summaries = series_detector.expand_multilink_series(
+                valid_urls,
+                scope=multilink_scope,
+                include_subfolders=True,
+            )
+            if series_summaries:
+                download_items = expanded_items
+                valid_urls = [item[0] if isinstance(item, tuple) else item for item in download_items]
+                append_system_log(
+                    f"Multilink series expansion: {len(series_summaries)} series detected -> {len(valid_urls)} total item(s)"
+                )
+        except Exception as exc:
+            append_system_log(f"Multilink series expansion note: {exc}")
 
     # 3. Output directory resolution
     base_dir = DOWNLOADS_DIR

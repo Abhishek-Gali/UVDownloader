@@ -1884,3 +1884,149 @@ def detect_series_from_page(
                 chosen.series_title = canon
         return chosen
     return None
+
+
+_DIRECT_MEDIA_EXTENSIONS = (
+    '.m3u8', '.mpd', '.mp4', '.mkv', '.webm', '.avi', '.mov', '.flv', '.ts', '.mp3', '.m4a', '.aac', '.wav'
+)
+
+
+def _sanitize_series_folder_name(name: str) -> str:
+    """Sanitize a series title into a safe cross-platform directory name."""
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', '_', str(name or '')).strip(' .')
+    return cleaned or "Series"
+
+
+def _is_direct_media_url(url: str) -> bool:
+    """Return True if the URL path points directly to a media file or stream manifest."""
+    try:
+        path_lower = (urlparse(url).path or '').lower()
+        return path_lower.endswith(_DIRECT_MEDIA_EXTENSIONS)
+    except Exception:
+        return False
+
+
+def _expand_single_pattern(
+    pattern: EpisodePattern,
+    scope: str = "all_seasons",
+    cancel_event: Optional[threading.Event] = None,
+) -> Tuple[str, List[Tuple[str, str]], int]:
+    """
+    Probe a detected EpisodePattern and return (series_title, [(ep_url, season_sub)], season_count).
+    """
+    multi = None
+    try:
+        multi = probe_all_seasons(pattern, cancel_event=cancel_event)
+    except Exception:
+        multi = None
+
+    series_title = (
+        (multi.main_title if multi else None)
+        or pattern.main_series_title
+        or pattern.series_title
+        or "Series"
+    )
+
+    if multi and multi.seasons:
+        if scope == "season":
+            curr_s = multi.get_current_season()
+            eps = curr_s.get_episode_urls() if curr_s else []
+            season_count = 1
+        else:
+            eps = multi.get_all_episodes()
+            season_count = len(multi.seasons)
+        if eps:
+            return series_title, eps, season_count
+
+    try:
+        probed = probe_series_range(pattern, cancel_event=cancel_event)
+    except Exception:
+        probed = None
+
+    start_ep = probed[0] if probed else 1
+    end_ep = probed[1] if probed else pattern.current_episode
+    if end_ep < start_ep:
+        start_ep, end_ep = end_ep, start_ep
+    season_sub = f"Season {pattern.season_number}" if pattern.season_number else ""
+    eps = [(pattern.format_url(ep), season_sub) for ep in range(start_ep, end_ep + 1)]
+    return series_title, eps, 1
+
+
+def expand_multilink_series(
+    urls: List[str],
+    scope: str = "all_seasons",
+    include_subfolders: bool = True,
+    cancel_event: Optional[threading.Event] = None,
+    status_callback=None,
+) -> Tuple[List, List[dict]]:
+    """
+    Inspect every URL in a multilink list; expand any URL that belongs to a series
+    into its full episode list while preserving non-series URLs and deduplicating.
+
+    Returns (expanded_items, series_summaries).
+    """
+    expanded_items: List = []
+    series_summaries: List[dict] = []
+    seen_urls = set()
+
+    for raw_item in urls:
+        if cancel_event and cancel_event.is_set():
+            break
+
+        u = raw_item[0] if isinstance(raw_item, tuple) else raw_item
+        if not isinstance(u, str) or not u.strip():
+            continue
+        u = u.strip()
+
+        if u in seen_urls:
+            continue
+
+        if _is_direct_media_url(u):
+            seen_urls.add(u)
+            expanded_items.append(raw_item)
+            continue
+
+        if status_callback:
+            try:
+                status_callback(f"Checking for series: {u}")
+            except Exception:
+                pass
+
+        pattern = None
+        try:
+            pattern = detect_series_from_page(u, cancel_event=cancel_event)
+        except Exception:
+            pattern = None
+
+        if not pattern:
+            seen_urls.add(u)
+            expanded_items.append(raw_item)
+            continue
+
+        series_title, raw_eps, season_count = _expand_single_pattern(
+            pattern, scope=scope, cancel_event=cancel_event
+        )
+        clean_series_folder = _sanitize_series_folder_name(series_title)
+
+        added_eps = 0
+        for ep_url, season_sub in raw_eps:
+            if ep_url in seen_urls:
+                continue
+            seen_urls.add(ep_url)
+            added_eps += 1
+            if include_subfolders:
+                sub = os.path.join(clean_series_folder, season_sub) if season_sub else clean_series_folder
+                expanded_items.append((ep_url, sub))
+            else:
+                expanded_items.append(ep_url)
+        seen_urls.add(u)
+
+        if added_eps > 0:
+            series_summaries.append({
+                "source_url": u,
+                "series_title": series_title,
+                "seasons_count": season_count,
+                "episodes_count": added_eps,
+            })
+
+    return expanded_items, series_summaries
