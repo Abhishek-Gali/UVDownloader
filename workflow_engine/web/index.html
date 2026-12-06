@@ -1,0 +1,356 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="Automated Site Workflow Studio for searching, analyzing, batch downloading, and auto-watching ongoing series.">
+  <title>Universal Video Downloader · Workflow Studio</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Host+Grotesk:wght@400;500;600&family=Atkinson+Hyperlegible+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/tokens.css">
+  <link rel="stylesheet" href="/base.css">
+  <link rel="stylesheet" href="/workflow.css">
+</head>
+<body>
+  <!-- Top Bar Shell -->
+  <header class="top-bar">
+    <div class="top-bar-inner">
+      <div class="brand-group">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+          </svg>
+        </div>
+        <div class="brand-details">
+          <span class="brand-title">Workflow Studio</span>
+          <span class="brand-version">engine v1.0</span>
+        </div>
+        <div class="status-chip" id="redirectStatusChip">
+          <span class="status-indicator online" id="redirectIndicator" aria-hidden="true"></span>
+          <span id="redirectStatusText">checking redirection…</span>
+        </div>
+      </div>
+
+      <nav class="top-actions" aria-label="Studio navigation and utilities">
+        <a href="/studio/" class="btn btn-ghost btn-sm" title="Open Classic Studio UI">Classic Studio</a>
+        <button type="button" class="btn btn-outline btn-sm" id="openFolderBtn">
+          <span>Open downloads</span>
+        </button>
+        <button type="button" class="btn btn-outline btn-sm" id="refreshHealthBtn">
+          <span>Check site health</span>
+        </button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="page-shell">
+    <div class="container">
+      <!-- Real-time Workflow Telemetry Ribbon -->
+      <section class="telemetry-band" aria-label="Workflow telemetry">
+        <div class="telemetry-grid">
+          <div class="telemetry-card">
+            <div class="telemetry-label">Registered adapters</div>
+            <div class="telemetry-value num" id="metricSitesCount">0</div>
+            <div class="telemetry-meta" id="metricSitesDomains">loading adapters…</div>
+          </div>
+          <div class="telemetry-card">
+            <div class="telemetry-label">Auto-watch subs</div>
+            <div class="telemetry-value num" id="metricSubsCount">0</div>
+            <div class="telemetry-meta" id="metricSubsActive">0 active</div>
+          </div>
+          <div class="telemetry-card">
+            <div class="telemetry-label">Active queue</div>
+            <div class="telemetry-value num" id="metricQueueCount">0</div>
+            <div class="telemetry-meta" id="metricWatcherState">watcher idle</div>
+          </div>
+          <div class="telemetry-card">
+            <div class="telemetry-label">Primary site health</div>
+            <div class="telemetry-value num" id="metricHealthCode">--</div>
+            <div class="telemetry-meta" id="metricHealthLabel">probing…</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Main Workflow Bento: Search/Analyze + Episode Inspector / Queue -->
+      <div class="studio-bento">
+        <!-- Left Panel: Search, Analyze & Download Config -->
+        <section class="panel" aria-labelledby="discoverHeading">
+          <div class="panel-header">
+            <div>
+              <h2 id="discoverHeading" class="panel-title">Search &amp; analyze series</h2>
+              <span class="panel-caption">Search by title or paste any series / episode URL</span>
+            </div>
+            <select id="siteSelect" class="control-select site-select" aria-label="Target site adapter">
+              <option value="">Auto-detect site</option>
+            </select>
+          </div>
+
+          <form id="analyzeForm" class="search-bar-row">
+            <div class="input-shell flex-1">
+              <input
+                type="text"
+                id="targetInput"
+                class="control-input-bare"
+                placeholder="Search e.g. 'bleach' or paste https://aniwatchtv.ro/anime/..."
+                required
+              >
+            </div>
+            <button type="button" class="btn btn-outline btn-md" id="searchBtn">Search</button>
+            <button type="submit" class="btn btn-primary btn-md" id="analyzeBtn">
+              <span class="btn-spinner" id="analyzeSpinner" hidden></span>
+              <span id="analyzeBtnText">Analyze</span>
+            </button>
+          </form>
+
+          <!-- Search Results Grid -->
+          <div class="subpanel" id="searchResultsPanel" hidden>
+            <div class="subpanel-header">
+              <span class="subpanel-title" id="searchResultsHeading">Search results</span>
+              <button type="button" class="btn btn-ghost btn-xs" id="clearSearchBtn">Close</button>
+            </div>
+            <div class="search-results-list" id="searchResultsList"></div>
+          </div>
+
+          <!-- Series Analysis Result Card -->
+          <div class="analysis-card" id="analysisCard" hidden>
+            <div class="analysis-header">
+              <img id="analysisPoster" class="analysis-poster" alt="" referrerpolicy="no-referrer" hidden>
+              <div class="analysis-summary">
+                <div class="analysis-title-row">
+                  <h3 id="analysisTitle" class="analysis-title">--</h3>
+                  <span class="chip" id="analysisStatusChip">unknown</span>
+                </div>
+                <div class="analysis-meta-chips" id="analysisMetaChips"></div>
+                <div class="analysis-genres" id="analysisGenres"></div>
+              </div>
+            </div>
+
+            <!-- Ongoing Prompt Callout -->
+            <div class="ongoing-banner" id="ongoingBanner" hidden>
+              <div class="ongoing-banner-text">
+                <strong>Ongoing Series Detected</strong>
+                <p id="ongoingPromptText"></p>
+              </div>
+            </div>
+
+            <!-- Related Seasons / Arcs -->
+            <div class="related-arcs-box" id="relatedArcsBox" hidden>
+              <div class="form-sublabel">Related seasons &amp; arcs</div>
+              <div class="arcs-chip-row" id="relatedArcsList"></div>
+            </div>
+
+            <!-- Download Options -->
+            <div class="config-grid">
+              <div class="config-cell">
+                <label for="dlScopeSelect" class="form-sublabel">Episode scope</label>
+                <select id="dlScopeSelect" class="control-select">
+                  <option value="all" selected>All detected episodes</option>
+                  <option value="season">Current season only</option>
+                  <option value="range">Custom episode range</option>
+                  <option value="none">Subscribe only (watch future episodes)</option>
+                </select>
+                <div class="range-pair" id="dlRangePair" hidden>
+                  <input type="number" id="dlRangeStart" class="control-input" min="1" value="1" placeholder="From">
+                  <input type="number" id="dlRangeEnd" class="control-input" min="1" value="12" placeholder="To">
+                </div>
+              </div>
+
+              <div class="config-cell">
+                <label for="dlAudioSelect" class="form-sublabel">Audio &amp; format</label>
+                <div class="range-pair">
+                  <select id="dlAudioSelect" class="control-select">
+                    <option value="sub" selected>SUB (Japanese)</option>
+                    <option value="dub">DUB (English)</option>
+                  </select>
+                  <select id="dlFormatSelect" class="control-select">
+                    <option value="mp4" selected>MP4</option>
+                    <option value="mp3">MP3</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="config-cell">
+                <label for="dlResSelect" class="form-sublabel">Max resolution &amp; workers</label>
+                <div class="range-pair">
+                  <select id="dlResSelect" class="control-select">
+                    <option value="">Best</option>
+                    <option value="1080" selected>1080p</option>
+                    <option value="720">720p</option>
+                    <option value="480">480p</option>
+                  </select>
+                  <input type="number" id="dlWorkersInput" class="control-input" min="1" max="5" value="3" title="Concurrent workers">
+                </div>
+              </div>
+
+              <div class="config-cell">
+                <label for="dlOutputInput" class="form-sublabel">Output directory (optional)</label>
+                <div class="input-action-row">
+                  <input type="text" id="dlOutputInput" class="control-input" placeholder="Default downloads/">
+                  <button type="button" class="btn btn-outline btn-sm" id="dlBrowseBtn">Browse</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="analysis-actions">
+              <button type="button" class="btn btn-primary btn-submit" id="startWorkflowDownloadBtn">
+                <span id="startWorkflowBtnText">Download series</span>
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Right Panel: Episodes Inspector, Active Tasks & Console -->
+        <aside class="panel inspector-panel" aria-labelledby="inspectorHeading">
+          <div class="panel-header">
+            <h2 id="inspectorHeading" class="panel-title">Episodes &amp; execution</h2>
+            <span class="chip chip-neutral" id="episodeCountBadge">0 episodes</span>
+          </div>
+
+          <div class="table-shell episode-table-shell">
+            <table class="library-table">
+              <thead>
+                <tr>
+                  <th scope="col">#</th>
+                  <th scope="col">Episode title</th>
+                  <th scope="col">ID</th>
+                  <th scope="col" class="cell-align-right">Quick</th>
+                </tr>
+              </thead>
+              <tbody id="episodeTableBody">
+                <tr class="state-row">
+                  <td colspan="4" class="state-cell">Analyze a series to inspect available episodes</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <!-- Active Queue -->
+          <div class="subpanel" id="queuePanel" hidden>
+            <div class="subpanel-header">
+              <span class="subpanel-title">Active download queue</span>
+              <span class="chip chip-cool" id="queueRunningBadge">0 running</span>
+            </div>
+            <div class="queue-list" id="queueList"></div>
+          </div>
+
+          <!-- Compact Log Stream -->
+          <div class="console-drawer">
+            <div class="drawer-header">
+              <span class="drawer-title">Execution stream</span>
+              <button type="button" class="btn btn-ghost btn-xs" id="refreshLogsBtn">Refresh</button>
+            </div>
+            <div class="console-viewport" id="consoleLogs">
+              <div class="console-line">Workflow Studio initialized.</div>
+            </div>
+          </div>
+        </aside>
+      </div>
+
+      <!-- Subscriptions Auto-Watch Table -->
+      <section class="panel section-gap" aria-labelledby="subsHeading">
+        <div class="panel-header">
+          <div>
+            <h2 id="subsHeading" class="panel-title">Auto-watch subscriptions</h2>
+            <span class="panel-caption">Ongoing series monitored automatically for new episode releases</span>
+          </div>
+          <div class="btn-group-sm">
+            <button type="button" class="btn btn-outline btn-sm" id="checkSubsNowBtn">
+              <span class="btn-spinner" id="checkSubsSpinner" hidden></span>
+              <span>Check for new episodes now</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="table-shell">
+          <table class="library-table">
+            <thead>
+              <tr>
+                <th scope="col">Series</th>
+                <th scope="col">Site</th>
+                <th scope="col">Audio</th>
+                <th scope="col">Known eps</th>
+                <th scope="col">Status</th>
+                <th scope="col">Last checked</th>
+                <th scope="col" class="cell-align-right">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="subsTableBody">
+              <tr class="state-row">
+                <td colspan="7" class="state-cell">Loading subscriptions…</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Bottom Bento: Airing Schedule + Site Health -->
+      <div class="bottom-bento">
+        <!-- Airing Schedule -->
+        <section class="panel" aria-labelledby="scheduleHeading">
+          <div class="panel-header">
+            <div>
+              <h2 id="scheduleHeading" class="panel-title">Airing schedule</h2>
+              <span class="panel-caption">Estimated release calendar from site adapter</span>
+            </div>
+            <div class="btn-group-sm">
+              <input type="date" id="scheduleDateInput" class="control-input date-input" aria-label="Schedule date">
+              <button type="button" class="btn btn-outline btn-sm" id="loadScheduleBtn">Load</button>
+            </div>
+          </div>
+
+          <div class="schedule-list" id="scheduleList">
+            <div class="empty-inline">Select a date or click Load to view airing schedule.</div>
+          </div>
+        </section>
+
+        <!-- Site Health Diagnostics -->
+        <section class="panel" aria-labelledby="healthHeading">
+          <div class="panel-header">
+            <div>
+              <h2 id="healthHeading" class="panel-title">Site adapter health</h2>
+              <span class="panel-caption">Reachability, HTTP edge status, cache &amp; CAPTCHA state</span>
+            </div>
+            <button type="button" class="btn btn-outline btn-sm" id="recheckHealthBtn">Probe all</button>
+          </div>
+
+          <div class="health-grid" id="healthGrid">
+            <div class="empty-inline">Checking adapter health…</div>
+          </div>
+        </section>
+      </div>
+    </div>
+  </main>
+
+  <!-- Ongoing Series Auto-Watch Confirmation Modal -->
+  <div class="modal-scrim" id="autoWatchModal" hidden>
+    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="autoWatchModalTitle">
+      <div class="modal-header">
+        <h3 id="autoWatchModalTitle" class="modal-title">Ongoing Series Confirmation</h3>
+        <button type="button" class="btn btn-ghost btn-sm" id="closeAutoWatchModalBtn" aria-label="Close modal">✕</button>
+      </div>
+      <div class="modal-viewport modal-stack">
+        <p id="autoWatchMessage" class="lead-text"></p>
+        <div class="subpanel">
+          <div class="modal-option-title">Choose how to proceed:</div>
+          <ul class="modal-bullets">
+            <li><strong>Download &amp; Auto-Watch:</strong> Queue current episodes now and subscribe so newly released episodes download automatically.</li>
+            <li><strong>Download Current Only:</strong> Queue current episodes once without creating a background subscription.</li>
+          </ul>
+        </div>
+      </div>
+      <div class="modal-footer modal-actions-end">
+        <button type="button" class="btn btn-ghost btn-sm" id="cancelAutoWatchBtn">Cancel</button>
+        <button type="button" class="btn btn-outline btn-sm" id="confirmOnceBtn">Download Current Only</button>
+        <button type="button" class="btn btn-primary btn-sm" id="confirmAutoWatchBtn">Download &amp; Auto-Watch</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notification Shelf -->
+  <div class="toast-shelf" id="toastShelf" aria-live="polite"></div>
+
+  <script src="/workflow.js"></script>
+</body>
+</html>
