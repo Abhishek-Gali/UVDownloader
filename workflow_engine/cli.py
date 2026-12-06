@@ -193,12 +193,28 @@ def _safe_prompt(prompt_text: str, default: str = "") -> str:
         return default
 
 
+def _resolve_output_dir(args: argparse.Namespace) -> str:
+    """Return `--output` if provided, otherwise prompt interactively (or use default)."""
+    if args.output:
+        os.makedirs(args.output, exist_ok=True)
+        return args.output
+    default_dir = _default_downloads_dir()
+    if args.as_json or not sys.stdin.isatty():
+        return default_dir
+    chosen = _safe_prompt(f"Download folder [default: {default_dir}]: ", default="").strip().strip('"').strip("'")
+    if not chosen:
+        return default_dir
+    resolved = os.path.abspath(os.path.expanduser(chosen))
+    os.makedirs(resolved, exist_ok=True)
+    return resolved
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     activate_workflow_redirection()
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    out_dir = args.output or _default_downloads_dir()
+    out_dir = _resolve_output_dir(args)
     audio_only = args.fmt == "mp3"
 
     if args.check_subscriptions:
