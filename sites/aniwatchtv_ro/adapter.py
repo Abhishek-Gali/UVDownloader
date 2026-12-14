@@ -114,7 +114,10 @@ class AniwatchTvRoAdapter(SiteAdapter):
         if cancel_event and cancel_event.is_set():
             return _cancelled_analysis(self.site_id, target_url)
         if not fetched:
-            raise RuntimeError(f"Failed to fetch series page: {target_url}")
+            raise RuntimeError(
+                f"Failed to fetch series page: {target_url} "
+                "(network/Cloudflare blocked or timed out; try retrying with a trailing '/' or searching by title)"
+            )
 
         html_text, final_url = fetched
         final_info = catalog.parse_aniwatch_url(final_url)
@@ -178,6 +181,9 @@ class AniwatchTvRoAdapter(SiteAdapter):
         status = qtip_meta.get("status") or "unknown"
         if status == "unknown" and page_meta.get("status"):
             status = page_meta["status"]
+        # Some airing shows carry stale "Upcoming" / "Not yet aired" metadata even after episodes drop
+        if status == "upcoming" and episodes:
+            status = "ongoing"
 
         is_completed = status == "completed"
         is_ongoing = status == "ongoing"

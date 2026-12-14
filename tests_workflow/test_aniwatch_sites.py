@@ -667,6 +667,61 @@ class TestAniwatchWatcherAndAdapter(unittest.TestCase):
         self.assertTrue(ok_health.reachable)
         self.assertEqual(ok_health.cache_header, "hit")
 
+    def test_http_get_retries_without_doh_and_upcoming_with_episodes_becomes_ongoing(self):
+        from types import SimpleNamespace
+        from sites.base import http_get
+
+        calls = []
+
+        def fake_cffi_get(url, **kwargs):
+            calls.append(kwargs.get("curl_options"))
+            if len(calls) == 1:
+                return SimpleNamespace(status_code=503, text="edge reset", headers={}, url=url, cookies=None)
+            return SimpleNamespace(status_code=200, text="ok-body", headers={}, url=url, cookies=None)
+
+        with patch("sites.base.resolve_doh_ip", return_value="104.21.29.233"), \
+             patch("curl_cffi.requests.get", side_effect=fake_cffi_get), \
+             patch("urllib.request.urlopen", side_effect=AssertionError("Should not fall back to urllib")):
+            resp = http_get("https://aniwatchtv.ro/dragon-ball-super-beerus-episode-10")
+
+        self.assertIsNotNone(resp)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.text, "ok-body")
+        self.assertEqual(len(calls), 2)
+        self.assertIsNotNone(calls[0])
+        self.assertIsNone(calls[1])
+
+        adapter = AniwatchTvRoAdapter()
+        watch_html = (
+            '<html><head><meta name="hi-anime-id" content="39174"></head>'
+            '<body><div id="ani_detail" data-anime-id="39174" data-id="39180"></div>'
+            '<h2 class="film-name">Dragon Ball Super: Beerus</h2>'
+            + ("x" * 200)
+            + "</body></html>"
+        )
+        ep_list_payload = {
+            "status": True,
+            "html": (
+                '<a class="ssl-item ep-item" data-number="1" data-id="39180" '
+                'href="https://aniwatchtv.ro/dragon-ball-super-beerus-episode-1/"><div class="ep-name">Ep 1</div></a>'
+            ),
+        }
+        qtip_upcoming = {
+            "html": (
+                '<div class="pre-qtip-content"><div class="pre-qtip-title">Dragon Ball Super: Beerus</div>'
+                '<div class="pre-qtip-line"><span class="stick">Status:</span> '
+                '<span class="stick-text">Upcoming</span></div></div>'
+            )
+        }
+        with patch("sites.aniwatchtv_ro.catalog.fetch_html_page", return_value=(watch_html, "https://aniwatchtv.ro/dragon-ball-super-beerus-episode-10/")), \
+             patch("sites.aniwatchtv_ro.catalog.http_get_json", side_effect=[ep_list_payload, qtip_upcoming, {"success": True, "html": ""}]):
+            analysis = adapter.analyze_series("https://aniwatchtv.ro/dragon-ball-super-beerus-episode-10")
+
+        self.assertEqual(analysis.status, "ongoing")
+        self.assertTrue(analysis.is_ongoing)
+        self.assertFalse(analysis.is_completed)
+        self.assertEqual(analysis.raw_meta["raw_status"], "Upcoming")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -469,14 +469,27 @@ def http_get(
             return c_requests.get(url, **kwargs)
 
         resp = None
-        try:
-            resp = _do_cffi(curl_opts)
-        except Exception:
-            if curl_opts:
-                # Retry once without DoH pinning in case cached edge IP reset
-                resp = _do_cffi({})
-            else:
-                raise
+        last_exc: Optional[Exception] = None
+        attempt_opts = [curl_opts, {}] if curl_opts else [{}, {}]
+        for idx, opts in enumerate(attempt_opts):
+            if cancel_event and cancel_event.is_set():
+                return None
+            try:
+                candidate = _do_cffi(opts)
+                code = int(getattr(candidate, "status_code", 0) or 0)
+                if candidate is not None:
+                    resp = candidate
+                    # Retry once (without DoH pinning if applicable) on edge/challenge transient status
+                    if (code in (403, 429) or code >= 500) and idx < len(attempt_opts) - 1:
+                        continue
+                    break
+            except Exception as exc:
+                last_exc = exc
+                if idx < len(attempt_opts) - 1:
+                    continue
+
+        if resp is None and last_exc is not None:
+            resp = None
 
         if resp is not None:
             resp_cookies: Dict[str, str] = {}
@@ -509,7 +522,7 @@ def http_get(
     except ImportError:
         pass
     except Exception:
-        return None
+        pass
 
     # Standard-library urllib fallback when curl_cffi is not installed
     try:
