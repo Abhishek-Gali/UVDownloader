@@ -290,7 +290,9 @@ class DownloadRequest(BaseModel):
     urls: str = Field(..., description="Single URL, comma-separated URLs, newline-separated URLs, or cURL command")
     format: str = Field("mp4", description="'mp4' for video or 'mp3' for audio only")
     max_resolution: Optional[int] = Field(None, description="Max resolution height (e.g. 2160, 1440, 1080, 720, 480)")
-    workers: int = Field(DEFAULT_CONCURRENT_WORKERS, ge=1, le=10, description="Concurrent download workers")
+    workers: int = Field(4, ge=1, le=10, description="Concurrent download workers")
+    concurrent_fragments: Optional[int] = Field(None, ge=1, le=32, description="Concurrent HLS fragments per worker")
+    force_redownload: bool = Field(False, description="Re-download episodes even if files already exist")
     output_dir: Optional[str] = Field(None, description="Custom base download directory on local system")
     subfolder: Optional[str] = Field(None, description="Optional custom subfolder inside output_dir")
     embed_subtitles: bool = Field(True, description="Whether to embed English subtitles into MP4")
@@ -335,7 +337,9 @@ class WorkflowDownloadSeriesRequest(BaseModel):
     audio_pref: str = Field("sub", description="'sub' or 'dub'")
     format: str = Field("mp4", description="'mp4' or 'mp3'")
     max_resolution: Optional[int] = Field(1080, description="Maximum video resolution height")
-    workers: int = Field(DEFAULT_CONCURRENT_WORKERS, ge=1, le=10, description="Concurrent download workers")
+    workers: int = Field(4, ge=1, le=10, description="Concurrent download workers")
+    concurrent_fragments: Optional[int] = Field(None, ge=1, le=32, description="Concurrent HLS fragments per worker")
+    force_redownload: bool = Field(False, description="Re-download episodes even if files already exist")
     output_dir: Optional[str] = Field(None, description="Custom base download directory")
     subfolder: Optional[str] = Field(None, description="Optional subfolder name")
     embed_subtitles: bool = Field(True, description="Whether to embed subtitles")
@@ -534,6 +538,15 @@ def run_download_job(
                 tasks_store[task_id]["results"].append(res)
                 tasks_store[task_id]["completed_count"] = completed_count
 
+    def _on_speed(snap: Dict[str, float]):
+        with tasks_lock:
+            t = tasks_store.get(task_id)
+            if t and t.get("status") == "running":
+                prog = t.setdefault("progress", {})
+                prog["aggregate_speed"] = snap.get("bytes_per_sec", 0.0)
+                prog["aggregate_mbps"] = snap.get("mbps", 0.0)
+                prog["active_workers"] = int(snap.get("active_workers", 0))
+
     try:
         results = run_batch_download_items(
             items=urls,
@@ -550,6 +563,7 @@ def run_download_job(
             browser_mode=browser_mode,
             audio_pref=audio_pref,
             progress_callback_factory=_make_pcb,
+            speed_callback=_on_speed,
             on_item_complete=_on_complete,
             log_callback=append_system_log,
             download_fn=download_single_video,
@@ -1114,6 +1128,7 @@ def workflow_download_series(payload: WorkflowDownloadSeriesRequest):
         add_subscription_record,
         build_ongoing_prompt,
         collect_known_episode_numbers,
+        scan_existing_episodes,
         select_episodes_from_analysis,
     )
 
@@ -1149,12 +1164,18 @@ def workflow_download_series(payload: WorkflowDownloadSeriesRequest):
     )
 
     target_dir = _resolve_target_directory(payload.output_dir, payload.subfolder)
+    pending_items, skipped_existing = scan_existing_episodes(
+        download_items,
+        target_dir,
+        audio_only=(payload.format or "mp4").lower() == "mp3",
+        force_redownload=payload.force_redownload,
+    )
     cookie_file = _resolve_cookie_file(payload.cookie_file)
     task_id = None
-    if download_items:
-        valid_urls = [it[0] if isinstance(it, tuple) else it for it in download_items]
+    if pending_items:
+        valid_urls = [it[0] if isinstance(it, tuple) else it for it in pending_items]
         task_id = _enqueue_download_task(
-            download_items=download_items,
+            download_items=pending_items,
             valid_urls=valid_urls,
             target_dir=target_dir,
             audio_only=(payload.format or "mp4").lower() == "mp3",
@@ -1201,7 +1222,9 @@ def workflow_download_series(payload: WorkflowDownloadSeriesRequest):
         "is_ongoing": analysis.is_ongoing,
         "is_completed": analysis.is_completed,
         "task_id": task_id,
-        "queued_episodes": len(download_items),
+        "queued_episodes": len(pending_items),
+        "skipped_existing_count": len(skipped_existing),
+        "skipped_episodes": [r.get("episode") for r in skipped_existing if r.get("episode") is not None],
         "target_dir": target_dir,
         "subscription": subscription,
     }

@@ -791,10 +791,14 @@ class _CurlCffiHlsRelay:
         def _get_session():
             sess = getattr(thread_local, 'session', None)
             if sess is None:
-                sess_kwargs: Dict[str, Any] = {'impersonate': 'chrome'}
+                sess_kwargs: Dict[str, Any] = {'impersonate': 'chrome', 'max_clients': 32}
                 if curl_opts:
                     sess_kwargs['curl_options'] = curl_opts
-                sess = c_requests.Session(**sess_kwargs)
+                try:
+                    sess = c_requests.Session(**sess_kwargs)
+                except TypeError:
+                    sess_kwargs.pop('max_clients', None)
+                    sess = c_requests.Session(**sess_kwargs)
                 for cname, cval, cdom, cpath in cookie_entries:
                     try:
                         sess.cookies.set(cname, cval, domain=cdom, path=cpath)
@@ -3130,6 +3134,7 @@ def _execute_stream_sniff(
     custom_title: Optional[str] = None,
     source_address: Optional[str] = None,
     max_workers: int = 1,
+    concurrent_fragments: Optional[int] = None,
     embed_subtitles: bool = True,
     progress_callback: Optional[Any] = None,
     cancel_event: Optional[threading.Event] = None,
@@ -3304,6 +3309,7 @@ def _execute_stream_sniff(
                 _auto_sniffed=True,
                 source_address=target_source_address,
                 max_workers=max_workers,
+                concurrent_fragments=concurrent_fragments,
                 embed_subtitles=embed_subtitles,
                 progress_callback=progress_callback,
                 external_subtitles=sniffed_subtitles,
@@ -3365,6 +3371,7 @@ def download_single_video(
     _auto_sniffed: bool = False,
     source_address: Optional[str] = None,
     max_workers: int = 1,
+    concurrent_fragments: Optional[int] = None,
     embed_subtitles: bool = True,
     progress_callback: Optional[Any] = None,
     external_subtitles: Optional[List[Dict[str, Any]]] = None,
@@ -3448,6 +3455,7 @@ def download_single_video(
             '_auto_sniffed': _auto_sniffed,
             'source_address': source_address,
             'max_workers': max_workers,
+            'concurrent_fragments': concurrent_fragments,
             'embed_subtitles': embed_subtitles,
             'progress_callback': progress_callback,
             'external_subtitles': external_subtitles,
@@ -3495,6 +3503,7 @@ def download_single_video(
             custom_title=custom_title,
             source_address=source_address,
             max_workers=max_workers,
+            concurrent_fragments=concurrent_fragments,
             embed_subtitles=embed_subtitles,
             progress_callback=progress_callback,
             cancel_event=cancel_event,
@@ -3664,13 +3673,17 @@ def download_single_video(
         # Resume interrupted downloads
         'continuedl': True,
 
-        # Download multiple HLS/DASH fragments concurrently while avoiding CDN rate-limit storms
+        # Download multiple HLS/DASH fragments concurrently; allow explicit high-speed override from workflow_engine
         'concurrent_fragment_downloads': (
-            (3 if max_workers <= 2 else 2)
-            if is_generic_stream
-            else (max(4, min(DEFAULT_CONCURRENT_FRAGMENTS, 24 // max_workers)) if max_workers > 1 else DEFAULT_CONCURRENT_FRAGMENTS)
+            max(1, min(32, int(concurrent_fragments)))
+            if concurrent_fragments is not None
+            else (
+                (3 if max_workers <= 2 else 2)
+                if is_generic_stream
+                else (max(4, min(DEFAULT_CONCURRENT_FRAGMENTS, 24 // max_workers)) if max_workers > 1 else DEFAULT_CONCURRENT_FRAGMENTS)
+            )
         ),
-        'buffersize': 1024 * 1024,
+        'buffersize': 4 * 1024 * 1024,
 
         # Keep .part files for resumable downloads
         'part': True,

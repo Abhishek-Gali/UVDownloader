@@ -416,6 +416,97 @@ class TestWorkflowServerAndCLI(unittest.TestCase):
         with patch("workflow_engine.cli.check_subscriptions_and_queue", return_value={"checked": 1, "new_episodes_found": 0}):
             self.assertEqual(wf_cli.run_watch_loop(interval_seconds=1.0, base_output_dir=self._tmp_dir.name, max_cycles=1), 0)
 
+    def test_existing_folder_skip_and_high_speed_concurrency(self):
+        from workflow_engine import cli as wf_cli
+        from workflow_engine.workflows import (
+            AggregateSpeedTracker,
+            run_batch_download_items,
+            scan_existing_episodes,
+        )
+
+        series_dir = os.path.join(self._tmp_dir.name, "One Piece")
+        os.makedirs(series_dir, exist_ok=True)
+        # Ep 1 complete (>1 MiB), Ep 2 incomplete (.part present), Ep 3 missing
+        ep1_path = os.path.join(series_dir, "One Piece - Episode 1.mp4")
+        ep2_path = os.path.join(series_dir, "One Piece - Episode 2.mp4")
+        ep2_part = ep2_path + ".part"
+        with open(ep1_path, "wb") as fh:
+            fh.write(b"0" * (1024 * 1024 + 64))
+        with open(ep2_path, "wb") as fh:
+            fh.write(b"0" * (1024 * 1024 + 64))
+        with open(ep2_part, "wb") as fh:
+            fh.write(b"partial")
+
+        items = [
+            ("https://aniwatchtv.ro/one-piece-episode-1/", "One Piece"),
+            ("https://aniwatchtv.ro/one-piece-episode-2/", "One Piece"),
+            ("https://aniwatchtv.ro/one-piece-episode-3/", "One Piece"),
+            ("https://aniwatchtv.ro/one-piece-episode-4/", "One Piece"),
+        ]
+        pending, skipped = scan_existing_episodes(items, self._tmp_dir.name)
+        self.assertEqual([u for u, _ in pending], [
+            "https://aniwatchtv.ro/one-piece-episode-2/",
+            "https://aniwatchtv.ro/one-piece-episode-3/",
+            "https://aniwatchtv.ro/one-piece-episode-4/",
+        ])
+        self.assertEqual([r["episode"] for r in skipped], [1])
+
+        # force_redownload=True queues all items
+        pending_all, skipped_none = scan_existing_episodes(items, self._tmp_dir.name, force_redownload=True)
+        self.assertEqual(len(pending_all), 4)
+        self.assertEqual(skipped_none, [])
+
+        # AggregateSpeedTracker sums worker speeds in MB/s and Mbps
+        tracker = AggregateSpeedTracker()
+        tracker.update(0, 10_000_000)
+        tracker.update(1, 15_000_000)
+        snap = tracker.snapshot()
+        self.assertAlmostEqual(snap["mb_per_sec"], 25.0, places=2)
+        self.assertAlmostEqual(snap["mbps"], 200.0, places=2)
+        self.assertEqual(int(snap["active_workers"]), 2)
+
+        # run_batch_download_items scales workers=4 (>2) and passes concurrent_fragments
+        seen_calls = []
+        speed_snaps = []
+
+        def fake_dl(**kwargs):
+            seen_calls.append(kwargs)
+            pcb = kwargs.get("progress_callback")
+            if pcb:
+                pcb({"status": "downloading", "speed": 12_000_000})
+                pcb({"status": "finished"})
+            return {"url": kwargs["url"], "success": True, "count": 1}
+
+        batch_res = run_batch_download_items(
+            items=items,
+            target_dir=self._tmp_dir.name,
+            max_workers=4,
+            speed_callback=lambda s: speed_snaps.append(s),
+            download_fn=fake_dl,
+        )
+        self.assertEqual(len(batch_res), 4)
+        self.assertEqual(len(seen_calls), 3)  # Ep 1 skipped before download_fn
+        self.assertEqual(seen_calls[0]["max_workers"], 4)
+        self.assertEqual(seen_calls[0]["concurrent_fragments"], 6)
+        self.assertTrue(any(s["mb_per_sec"] >= 12.0 for s in speed_snaps))
+
+        # CLI --json reports skipped_existing and honors --redownload
+        adapter = SiteRegistry.get_adapter("aniwatchtv_ro")
+        buf = io.StringIO()
+        with patch.object(adapter, "analyze_series", return_value=_make_completed_analysis()), \
+             patch("workflow_engine.cli._download_items_batch", return_value=[{"success": True}]) as mock_batch, \
+             patch("sys.stdout", buf):
+            rc = wf_cli.main([
+                "https://aniwatchtv.ro/anime/bleach-thousand-year-blood-war-arc/",
+                "--output",
+                self._tmp_dir.name,
+                "--json",
+            ])
+        self.assertEqual(rc, 0)
+        mock_batch.assert_called_once()
+        # Both Bleach episodes had no files in Bleach folder -> 0 skipped
+        self.assertEqual(json.loads(buf.getvalue())["skipped_existing"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

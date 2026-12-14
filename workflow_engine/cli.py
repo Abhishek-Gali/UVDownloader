@@ -28,6 +28,7 @@ from workflow_engine.workflows import (
     collect_known_episode_numbers,
     resolve_adapter,
     run_batch_download_items,
+    scan_existing_episodes,
     select_episodes_from_analysis,
     serialize_series_analysis,
 )
@@ -44,23 +45,44 @@ def _download_items_batch(
     base_output_dir: str,
     audio_only: bool = False,
     max_resolution: Optional[int] = 1080,
-    workers: int = 3,
+    workers: int = 4,
+    concurrent_fragments: Optional[int] = None,
+    force_redownload: bool = False,
     audio_pref: str = "sub",
     browser_mode: str = "auto",
     embed_subtitles: bool = True,
     cancel_event: Optional[threading.Event] = None,
+    show_speed: bool = False,
 ) -> List[Dict[str, Any]]:
     """Execute batch downloads via the shared `run_batch_download_items` orchestrator."""
+    last_print = [0.0]
+
+    def _on_speed(snap: Dict[str, float]) -> None:
+        if not show_speed:
+            return
+        now = time.monotonic()
+        if (now - last_print[0]) < 2.5:
+            return
+        mb_s = snap.get("mb_per_sec", 0.0)
+        mbps = snap.get("mbps", 0.0)
+        active = int(snap.get("active_workers", 0))
+        if mb_s > 0:
+            last_print[0] = now
+            print(f"[Speed] Aggregate: {mb_s:.2f} MB/s ({mbps:.1f} Mbps) across {active} active stream(s)")
+
     return run_batch_download_items(
         items=items,
         target_dir=base_output_dir or _default_downloads_dir(),
         audio_only=audio_only,
         max_resolution=max_resolution,
         max_workers=workers,
+        concurrent_fragments=concurrent_fragments,
+        force_redownload=force_redownload,
         embed_subtitles=embed_subtitles,
         cancel_event=cancel_event,
         browser_mode=browser_mode,
         audio_pref=audio_pref,
+        speed_callback=_on_speed if show_speed else None,
     )
 
 
@@ -149,7 +171,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--format", dest="fmt", choices=["mp4", "mp3"], default="mp4", help="Output format (default: mp4)")
     parser.add_argument("--resolution", type=int, default=1080, help="Max video height (default: 1080)")
     parser.add_argument("--output", default=None, help="Output base directory")
-    parser.add_argument("--workers", type=int, default=3, help="Concurrent download workers (default: 3)")
+    parser.add_argument("--workers", type=int, default=4, help="Concurrent episode download workers (default: 4)")
+    parser.add_argument(
+        "--fragments",
+        type=int,
+        default=None,
+        help="Concurrent HLS fragments per worker (default: auto-scaled up to 16)",
+    )
+    parser.add_argument(
+        "--redownload",
+        action="store_true",
+        help="Re-download episodes even if matching files already exist in the output folder",
+    )
     parser.add_argument(
         "--browser-mode",
         choices=["auto", "http_only", "headless", "visible"],
@@ -335,6 +368,19 @@ def main(argv: Optional[List[str]] = None) -> int:
         series_folder=analysis.title,
     )
 
+    pending_items, skipped_existing = scan_existing_episodes(
+        download_items,
+        out_dir,
+        audio_only=audio_only,
+        force_redownload=args.redownload,
+    )
+    if skipped_existing and not args.as_json:
+        skipped_nums = [str(r["episode"]) for r in skipped_existing if r.get("episode") is not None]
+        print(
+            f"Found {len(skipped_existing)}/{len(download_items)} episode(s) already downloaded in '{out_dir}' "
+            f"(skipping {', '.join(skipped_nums[:15])}{'...' if len(skipped_nums) > 15 else ''})."
+        )
+
     subscription = None
     auto_watch = args.auto_watch
 
@@ -346,24 +392,32 @@ def main(argv: Optional[List[str]] = None) -> int:
                 ans = _safe_prompt("Download new episodes automatically? [y/N]: ", default="n").lower()
                 auto_watch = ans in ("y", "yes")
         if not args.as_json:
+            ep_word = "missing" if skipped_existing else "current"
             print(
-                f"Ongoing series workflow: downloading {len(download_items)} current episode(s)"
+                f"Ongoing series workflow: downloading {len(pending_items)} {ep_word} episode(s)"
                 + (" + enabling auto-watch." if auto_watch else " (one-time download).")
             )
     else:
         auto_watch = False
         if not args.as_json:
-            print(f"Completed series workflow: downloading {len(download_items)} episode(s) directly.")
+            print(f"Completed series workflow: downloading {len(pending_items)} episode(s) directly.")
 
-    dl_results = _download_items_batch(
-        download_items,
-        base_output_dir=out_dir,
-        audio_only=audio_only,
-        max_resolution=args.resolution,
-        workers=args.workers,
-        audio_pref=args.audio,
-        browser_mode=args.browser_mode,
-    )
+    if pending_items:
+        dl_results = _download_items_batch(
+            pending_items,
+            base_output_dir=out_dir,
+            audio_only=audio_only,
+            max_resolution=args.resolution,
+            workers=args.workers,
+            concurrent_fragments=args.fragments,
+            force_redownload=True,
+            audio_pref=args.audio,
+            browser_mode=args.browser_mode,
+            show_speed=not args.as_json,
+        )
+        dl_results = list(skipped_existing) + list(dl_results)
+    else:
+        dl_results = list(skipped_existing)
 
     if analysis.is_ongoing and auto_watch:
         known_nums = collect_known_episode_numbers(analysis)
@@ -389,7 +443,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         "status": analysis.status,
         "is_ongoing": analysis.is_ongoing,
         "is_completed": analysis.is_completed,
-        "queued_episodes": len(download_items),
+        "queued_episodes": len(pending_items),
+        "skipped_existing": len(skipped_existing),
         "downloaded_success": success_count,
         "auto_watch_enabled": bool(auto_watch),
         "subscription": subscription,

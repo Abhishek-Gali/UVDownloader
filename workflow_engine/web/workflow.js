@@ -380,7 +380,7 @@ document.addEventListener('DOMContentLoaded', () => {
       audio_pref: dlAudioSelect.value,
       format: dlFormatSelect.value,
       max_resolution: dlResSelect.value ? Number(dlResSelect.value) : null,
-      workers: Number(dlWorkersInput.value || 3),
+      workers: Number(dlWorkersInput.value || 4),
       output_dir: dlOutputInput.value.trim() || null,
     };
   }
@@ -405,11 +405,12 @@ document.addEventListener('DOMContentLoaded', () => {
 
       autoWatchModal.hidden = true;
       pendingDownloadPayload = null;
+      const skipNote = data.skipped_existing_count > 0 ? ` (${data.skipped_existing_count} already on disk skipped)` : '';
       const msg = data.subscription
         ? (data.queued_episodes > 0
-            ? `Queued ${data.queued_episodes} ep(s) & registered auto-watch for "${data.title}".`
-            : `Subscribed to auto-watch new episodes for "${data.title}".`)
-        : `Queued ${data.queued_episodes} ep(s) for "${data.title}".`;
+            ? `Queued ${data.queued_episodes} ep(s)${skipNote} & registered auto-watch for "${data.title}".`
+            : `Subscribed to auto-watch new episodes for "${data.title}"${skipNote}.`)
+        : `Queued ${data.queued_episodes} ep(s)${skipNote} for "${data.title}".`;
       showToast(msg, 'ok');
       await Promise.all([loadSubscriptions(), loadTasks(), loadLogs()]);
     } catch (err) {

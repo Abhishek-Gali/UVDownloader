@@ -8,7 +8,9 @@ subscription updates share one single code path.
 """
 
 import os
+import re
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
@@ -257,12 +259,174 @@ def collect_known_episode_numbers(analysis: Any) -> List[int]:
     })
 
 
+_VIDEO_EXTS = {".mp4", ".mkv", ".webm", ".mov"}
+_AUDIO_EXTS = {".mp3", ".m4a", ".opus", ".aac"}
+_EP_FILE_RE = re.compile(
+    r"(?:\b(?:episode|ep)\s*[-_.]?\s*|S\d+E|\bE)(\d{1,4})\b|[-_\s\[](\d{1,4})\]?$",
+    re.I,
+)
+_EP_URL_RE = re.compile(r"(?:-episode-|episode[-_/]?)(\d{1,4})(?:-\d+)?/?(?:[?#]|$)", re.I)
+
+
+def _extract_ep_num_from_filename(filename: str) -> Optional[int]:
+    """Extract an episode number from a downloaded media filename stem."""
+    stem = os.path.splitext(os.path.basename(filename or ""))[0]
+    if not stem:
+        return None
+    m = _EP_FILE_RE.search(stem)
+    if not m:
+        return None
+    num_str = m.group(1) or m.group(2)
+    try:
+        return int(num_str) if num_str else None
+    except ValueError:
+        return None
+
+
+def _extract_ep_num_from_url(url: str) -> Optional[int]:
+    """Extract an episode number from a series episode URL when present."""
+    if not url:
+        return None
+    m = _EP_URL_RE.search(url)
+    if m:
+        try:
+            return int(m.group(1))
+        except ValueError:
+            return None
+    return None
+
+
+def _index_completed_episodes_in_dir(directory: str, audio_only: bool = False) -> Dict[int, str]:
+    """Return ``{episode_number: filepath}`` for valid completed media files in ``directory``."""
+    found: Dict[int, str] = {}
+    if not directory or not os.path.isdir(directory):
+        return found
+    allowed_exts = _AUDIO_EXTS if audio_only else _VIDEO_EXTS
+    try:
+        entries = os.listdir(directory)
+    except OSError:
+        return found
+    entry_set = {e.lower() for e in entries}
+    for name in entries:
+        ext = os.path.splitext(name)[1].lower()
+        if ext not in allowed_exts:
+            continue
+        lower_name = name.lower()
+        stem_lower = os.path.splitext(lower_name)[0]
+        # Skip incomplete downloads still holding .part / .ytdl / .temp.<ext> markers
+        if (
+            f"{lower_name}.part" in entry_set
+            or f"{lower_name}.ytdl" in entry_set
+            or f"{stem_lower}.temp{ext}" in entry_set
+        ):
+            continue
+        full_path = os.path.join(directory, name)
+        try:
+            if not os.path.isfile(full_path) or os.path.getsize(full_path) <= 1024 * 1024:
+                continue
+        except OSError:
+            continue
+        ep_num = _extract_ep_num_from_filename(name)
+        if ep_num is not None and ep_num not in found:
+            found[ep_num] = full_path
+    return found
+
+
+def scan_existing_episodes(
+    items: List[Any],
+    target_dir: str,
+    audio_only: bool = False,
+    force_redownload: bool = False,
+) -> Tuple[List[Any], List[Dict[str, Any]]]:
+    """
+    Inspect destination folders before stream sniffing and split ``items`` into
+    ``(pending_items, skipped_records)`` so already-downloaded episodes are skipped.
+    """
+    if force_redownload or not items:
+        return list(items), []
+
+    dir_cache: Dict[str, Dict[int, str]] = {}
+    pending: List[Any] = []
+    skipped: List[Dict[str, Any]] = []
+
+    for item in items:
+        ep_url = item[0] if isinstance(item, tuple) else item
+        subfolder = item[1] if isinstance(item, tuple) and len(item) > 1 else ""
+        item_dir = os.path.join(target_dir, subfolder) if subfolder else target_dir
+        ep_num = _extract_ep_num_from_url(str(ep_url or ""))
+
+        matched_file: Optional[str] = None
+        if ep_num is not None:
+            if item_dir not in dir_cache:
+                dir_cache[item_dir] = _index_completed_episodes_in_dir(item_dir, audio_only=audio_only)
+            matched_file = dir_cache[item_dir].get(ep_num)
+
+        if matched_file:
+            skipped.append({
+                "url": str(ep_url),
+                "episode": ep_num,
+                "file": matched_file,
+                "success": True,
+                "skipped": True,
+                "count": 1,
+                "message": f"Skipped already-downloaded Episode {ep_num}: {os.path.basename(matched_file)}",
+            })
+        else:
+            pending.append(item)
+
+    return pending, skipped
+
+
+class AggregateSpeedTracker:
+    """Thread-safe aggregate download speed tracker across concurrent workers."""
+
+    def __init__(self, stale_seconds: float = 5.0) -> None:
+        self._lock = threading.RLock()
+        self._stale_seconds = float(stale_seconds)
+        self._workers: Dict[Any, Tuple[float, float]] = {}
+
+    def update(self, worker_key: Any, speed_bps: Optional[float]) -> None:
+        now = time.monotonic()
+        val = float(speed_bps) if speed_bps and speed_bps > 0 else 0.0
+        with self._lock:
+            self._workers[worker_key] = (val, now)
+
+    def finish(self, worker_key: Any) -> None:
+        with self._lock:
+            self._workers.pop(worker_key, None)
+
+    def snapshot(self) -> Dict[str, float]:
+        now = time.monotonic()
+        total_bps = 0.0
+        active = 0
+        with self._lock:
+            stale_keys = [
+                k for k, (_, ts) in self._workers.items()
+                if (now - ts) > self._stale_seconds
+            ]
+            for k in stale_keys:
+                self._workers.pop(k, None)
+            for spd, _ in self._workers.values():
+                if spd > 0:
+                    total_bps += spd
+                    active += 1
+        return {
+            "bytes_per_sec": total_bps,
+            "mb_per_sec": total_bps / 1_000_000.0,
+            "mib_per_sec": total_bps / (1024.0 * 1024.0),
+            "mbps": (total_bps * 8.0) / 1_000_000.0,
+            "active_workers": float(active),
+        }
+
+
 def run_batch_download_items(
     items: List[Any],
     target_dir: str,
     audio_only: bool = False,
     max_resolution: Optional[int] = 1080,
-    max_workers: int = 3,
+    max_workers: int = 4,
+    concurrent_fragments: Optional[int] = None,
+    force_redownload: bool = False,
     embed_subtitles: bool = True,
     cookies_browser: Optional[str] = None,
     cookie_file: Optional[str] = None,
@@ -272,6 +436,7 @@ def run_batch_download_items(
     browser_mode: str = "auto",
     audio_pref: str = "sub",
     progress_callback_factory: Optional[Callable[[str], Callable[[Dict[str, Any]], None]]] = None,
+    speed_callback: Optional[Callable[[Dict[str, float]], None]] = None,
     on_item_complete: Optional[Callable[[Dict[str, Any], int], None]] = None,
     log_callback: Optional[Callable[[str], None]] = None,
     download_fn: Optional[Callable[..., Dict[str, Any]]] = None,
@@ -279,8 +444,9 @@ def run_batch_download_items(
     """
     Shared batch download executor for both `workflow_engine.server` and `workflow_engine.cli`.
 
-    Activates runtime redirection, computes adaptive streaming-host worker pacing,
-    optionally launches `StreamPrefetcher`, and invokes `download.download_single_video`.
+    Scans existing downloaded episodes first, activates runtime redirection, scales
+    worker and HLS fragment concurrency for high-bandwidth throughput, tracks live
+    aggregate speed, and invokes `download.download_single_video`.
     """
     if not items:
         return []
@@ -293,21 +459,46 @@ def run_batch_download_items(
     base_dir = sanitize_path(os.path.abspath(target_dir))
     os.makedirs(base_dir, exist_ok=True)
 
-    first_u = items[0][0] if isinstance(items[0], tuple) else items[0]
+    pending_items, skipped_results = scan_existing_episodes(
+        items,
+        base_dir,
+        audio_only=audio_only,
+        force_redownload=force_redownload,
+    )
+    if skipped_results and log_callback:
+        ep_labels = [str(r["episode"]) for r in skipped_results if r.get("episode") is not None]
+        log_callback(
+            f"Found {len(skipped_results)}/{len(items)} episode(s) already downloaded "
+            f"(skipping {', '.join(ep_labels[:12])}{'...' if len(ep_labels) > 12 else ''})."
+        )
+    if not pending_items:
+        return skipped_results
+
+    first_u = pending_items[0][0] if isinstance(pending_items[0], tuple) else pending_items[0]
     first_domain = (urlparse(str(first_u)).netloc or "").split(":")[0].lower()
     is_native_batch = any(d in first_domain for d in _NATIVE_BATCH_DOMAINS)
 
-    eff_workers = min(max(1, int(max_workers)), 2) if (len(items) > 3 and not is_native_batch) else max(1, int(max_workers))
-    if eff_workers != max_workers and log_callback:
-        log_callback(f"Long series ({len(items)} items) on streaming host: pacing to {eff_workers} workers.")
+    eff_workers = max(1, min(6, int(max_workers)))
+    if concurrent_fragments is not None:
+        eff_fragments = max(1, min(32, int(concurrent_fragments)))
+    elif eff_workers <= 1:
+        eff_fragments = 16
+    elif eff_workers == 2:
+        eff_fragments = 12
+    elif eff_workers == 3:
+        eff_fragments = 8
+    else:
+        eff_fragments = 6
+
+    speed_tracker = AggregateSpeedTracker()
 
     prefetcher = None
     try:
-        if len(items) > 1 and is_sniffer_available() and not is_native_batch:
+        if len(pending_items) > 1 and is_sniffer_available() and not is_native_batch:
             prefetcher = StreamPrefetcher(
-                items,
+                pending_items,
                 max_workers=eff_workers,
-                buffer_size=2,
+                buffer_size=max(4, eff_workers * 2),
                 browser_mode=browser_mode,
                 audio_pref=audio_pref,
                 cookie_file=cookie_file,
@@ -327,41 +518,65 @@ def run_batch_download_items(
             single_url = item
             item_dir = base_dir
         os.makedirs(item_dir, exist_ok=True)
-        pcb = progress_callback_factory(single_url) if progress_callback_factory else None
+        inner_pcb = progress_callback_factory(single_url) if progress_callback_factory else None
+
+        def _wrapped_pcb(info: Dict[str, Any]) -> None:
+            if isinstance(info, dict):
+                st = info.get("status")
+                if st == "downloading":
+                    speed_tracker.update(idx, info.get("speed"))
+                elif st == "finished":
+                    speed_tracker.finish(idx)
+                if speed_callback:
+                    try:
+                        speed_callback(speed_tracker.snapshot())
+                    except Exception:
+                        pass
+            if inner_pcb:
+                inner_pcb(info)
+
+        dl_kwargs: Dict[str, Any] = {
+            "url": single_url,
+            "output_path": item_dir,
+            "thread_id": idx + 1,
+            "audio_only": audio_only,
+            "max_resolution": max_resolution,
+            "cookie_file": cookie_file,
+            "cookies_from_browser": cookies_browser,
+            "referer": referer,
+            "custom_headers": custom_headers,
+            "embed_subtitles": embed_subtitles,
+            "max_workers": eff_workers,
+            "concurrent_fragments": eff_fragments,
+            "progress_callback": _wrapped_pcb if (inner_pcb or speed_callback) else None,
+            "cancel_event": ev,
+            "browser_mode": browser_mode,
+            "audio_pref": audio_pref,
+        }
         try:
             if log_callback:
                 log_callback(f"Worker #{idx + 1} processing: {single_url}")
-            return eff_download_fn(
-                url=single_url,
-                output_path=item_dir,
-                thread_id=idx + 1,
-                audio_only=audio_only,
-                max_resolution=max_resolution,
-                cookie_file=cookie_file,
-                cookies_from_browser=cookies_browser,
-                referer=referer,
-                custom_headers=custom_headers,
-                embed_subtitles=embed_subtitles,
-                max_workers=eff_workers,
-                progress_callback=pcb,
-                cancel_event=ev,
-                browser_mode=browser_mode,
-                audio_pref=audio_pref,
-            )
+            try:
+                return eff_download_fn(**dl_kwargs)
+            except TypeError:
+                dl_kwargs.pop("concurrent_fragments", None)
+                return eff_download_fn(**dl_kwargs)
         except Exception as exc:
             if log_callback:
                 log_callback(f"Worker #{idx + 1} error: {exc}")
             return {"url": single_url, "success": False, "count": 0, "message": f"Unexpected error: {exc}"}
+        finally:
+            speed_tracker.finish(idx)
 
-    results: List[Dict[str, Any]] = []
+    results: List[Dict[str, Any]] = list(skipped_results)
     executor = ThreadPoolExecutor(max_workers=eff_workers)
     try:
         future_to_url = {}
-        for idx, item in enumerate(items):
+        for idx, item in enumerate(pending_items):
             if ev.is_set():
                 break
-            if idx > 0 and len(items) > 1:
-                delay = 1.5 if (len(items) > 3 and not is_native_batch) else 0.35
+            if idx > 0 and len(pending_items) > 1:
+                delay = 0.15
                 if ev.wait(delay):
                     break
             fut = executor.submit(_worker, idx, item)
