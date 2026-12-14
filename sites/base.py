@@ -32,6 +32,16 @@ _DOH_LOCK = threading.RLock()
 _DOH_CACHE: Dict[str, str] = {}
 _COOKIE_LOCK = threading.RLock()
 _SITE_COOKIES: Dict[str, Dict[str, str]] = {}
+_HTTP_ERROR_STATE = threading.local()
+
+
+def get_last_http_error() -> str:
+    """Return the most recent transport or non-200 HTTP error recorded on this thread."""
+    return str(getattr(_HTTP_ERROR_STATE, "last_error", "") or "")
+
+
+def _set_last_http_error(msg: str) -> None:
+    _HTTP_ERROR_STATE.last_error = str(msg or "")
 
 
 @dataclass
@@ -350,23 +360,27 @@ def resolve_doh_ip(domain: str) -> Optional[str]:
     try:
         from curl_cffi import requests as c_requests
 
-        resp = c_requests.get(
-            f"https://1.1.1.1/dns-query?name={clean_domain}&type=A",
-            headers={"Accept": "application/dns-json"},
-            timeout=3,
+        doh_endpoints = (
+            (f"https://1.1.1.1/dns-query?name={clean_domain}&type=A", {"Accept": "application/dns-json"}),
+            (f"https://dns.google/resolve?name={clean_domain}&type=A", {"Accept": "application/dns-json"}),
         )
-        data = resp.json()
-        ips = [
-            ans.get("data")
-            for ans in (data.get("Answer") or [])
-            if ans.get("type") == 1 and ans.get("data")
-        ]
-        if ips:
-            ips.sort(key=lambda addr: (0 if addr.startswith("104.") else 1, addr))
-            chosen = ips[0]
-            with _DOH_LOCK:
-                _DOH_CACHE[clean_domain] = chosen
-            return chosen
+        for endpoint, doh_headers in doh_endpoints:
+            try:
+                resp = c_requests.get(endpoint, headers=doh_headers, timeout=3)
+                data = resp.json()
+                ips = [
+                    ans.get("data")
+                    for ans in (data.get("Answer") or [])
+                    if ans.get("type") == 1 and ans.get("data")
+                ]
+                if ips:
+                    ips.sort(key=lambda addr: (0 if addr.startswith("104.") else 1, addr))
+                    chosen = ips[0]
+                    with _DOH_LOCK:
+                        _DOH_CACHE[clean_domain] = chosen
+                    return chosen
+            except Exception:
+                continue
     except Exception:
         pass
     return None
@@ -437,6 +451,7 @@ def http_get(
     if not url or (cancel_event and cancel_event.is_set()):
         return None
 
+    _set_last_http_error("")
     parsed = urlparse(url)
     host = (parsed.netloc or "").split(":")[0].lower()
     port = parsed.port or (443 if (parsed.scheme or "https").lower() == "https" else 80)
@@ -479,12 +494,15 @@ def http_get(
                 code = int(getattr(candidate, "status_code", 0) or 0)
                 if candidate is not None:
                     resp = candidate
+                    if code != 200:
+                        _set_last_http_error(f"HTTP {code} from {url}")
                     # Retry once (without DoH pinning if applicable) on edge/challenge transient status
                     if (code in (403, 429) or code >= 500) and idx < len(attempt_opts) - 1:
                         continue
                     break
             except Exception as exc:
                 last_exc = exc
+                _set_last_http_error(f"curl_cffi {type(exc).__name__}: {exc}")
                 if idx < len(attempt_opts) - 1:
                     continue
 
@@ -512,8 +530,11 @@ def http_get(
                 except Exception:
                     resp_text = ""
 
+            code_val = int(getattr(resp, "status_code", 0) or 0)
+            if code_val == 200:
+                _set_last_http_error("")
             return HttpResponse(
-                status_code=int(getattr(resp, "status_code", 0) or 0),
+                status_code=code_val,
                 text=str(resp_text),
                 headers=resp_headers,
                 url=str(getattr(resp, "url", None) or url),
@@ -521,10 +542,10 @@ def http_get(
             )
     except ImportError:
         pass
-    except Exception:
-        pass
+    except Exception as exc:
+        _set_last_http_error(f"curl_cffi {type(exc).__name__}: {exc}")
 
-    # Standard-library urllib fallback when curl_cffi is not installed
+    # Standard-library urllib fallback when curl_cffi is not installed or transport failed
     try:
         fb_headers = dict(req_headers)
         if merged_cookies and not any(k.lower() == "cookie" for k in fb_headers):
@@ -532,13 +553,21 @@ def http_get(
         req = urllib.request.Request(url, headers=fb_headers)
         with urllib.request.urlopen(req, timeout=timeout) as r:
             body = r.read().decode("utf-8", errors="replace")
+            status_val = int(getattr(r, "status", 200))
+            if status_val == 200:
+                _set_last_http_error("")
+            else:
+                _set_last_http_error(f"HTTP {status_val} from {url}")
             return HttpResponse(
-                status_code=int(getattr(r, "status", 200)),
+                status_code=status_val,
                 text=body,
                 headers={str(k): str(v) for k, v in r.headers.items()},
                 url=str(r.geturl() or url),
             )
-    except Exception:
+    except Exception as exc:
+        prev = get_last_http_error()
+        err_msg = f"urllib {type(exc).__name__}: {exc}"
+        _set_last_http_error(f"{prev}; {err_msg}" if prev else err_msg)
         return None
 
 

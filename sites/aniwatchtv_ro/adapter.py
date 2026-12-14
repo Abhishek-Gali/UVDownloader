@@ -17,6 +17,7 @@ from sites.base import (
     ServerOption,
     SiteAdapter,
     SiteHealth,
+    get_last_http_error,
     http_get,
     http_get_json,
 )
@@ -114,9 +115,11 @@ class AniwatchTvRoAdapter(SiteAdapter):
         if cancel_event and cancel_event.is_set():
             return _cancelled_analysis(self.site_id, target_url)
         if not fetched:
+            detail = get_last_http_error()
+            reason = f"{detail}; " if detail else ""
             raise RuntimeError(
                 f"Failed to fetch series page: {target_url} "
-                "(network/Cloudflare blocked or timed out; try retrying with a trailing '/' or searching by title)"
+                f"({reason}check ISP/VPN/Cloudflare access or try searching by title)"
             )
 
         html_text, final_url = fetched

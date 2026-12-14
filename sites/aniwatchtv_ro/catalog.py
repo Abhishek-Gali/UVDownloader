@@ -7,13 +7,14 @@ from __future__ import annotations
 
 import html as html_lib
 import re
+import sys
 import threading
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import quote_plus, urljoin, urlparse
 
-from sites.base import EpisodeInfo, http_get, http_get_json, make_soup
+from sites.base import EpisodeInfo, http_get, http_get_json, make_soup, resolve_doh_ip
 from sites.aniwatchtv_ro.config import AniwatchConfig, get_config
 
 # Episode watch slug pattern handling WordPress collision suffixes like '-episode-1-2/'
@@ -340,14 +341,32 @@ def fetch_html_page(
 ) -> Optional[Tuple[str, str]]:
     """
     Fetch an HTML page and return ``(html_text, final_url)`` if HTTP 200 OK,
-    otherwise ``None``.
+    falling back to headless Playwright when HTTP hits a Cloudflare JS challenge.
     """
     cfg = config or get_config()
     headers = cfg.build_headers(referer=referer or f"{cfg.effective_base_url}/")
     resp = http_get(url, headers=headers, timeout=cfg.http_timeout, cancel_event=cancel_event)
-    if not resp or resp.status_code != 200 or not resp.text:
-        return None
-    return resp.text, resp.url
+    if resp and resp.status_code == 200 and resp.text:
+        low = resp.text.lower()
+        if "just a moment" not in low and "quick check" not in low and "attention required" not in low:
+            return resp.text, resp.url
+
+    # If HTTP hit Cloudflare JS check (403/503/interstitial), try headless Playwright if loaded
+    if resp is not None and resp.status_code in (200, 403, 503):
+        sd_mod = sys.modules.get("series_detector")
+        pw_fetch = getattr(sd_mod, "_fetch_with_playwright", None) if sd_mod else None
+        if callable(pw_fetch):
+            parsed = urlparse(url)
+            domain = (parsed.netloc or "").split(":")[0].lower()
+            dip = resolve_doh_ip(domain)
+            try:
+                content = pw_fetch(url, domain, dip, {}, headers, visible=False, cancel_event=cancel_event)
+                if content:
+                    return content, url
+            except Exception:
+                pass
+
+    return None
 
 
 def search_suggestions(
