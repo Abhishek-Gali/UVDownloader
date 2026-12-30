@@ -57,3 +57,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File native_gui\build.ps1 -RunTes
 
 - `UVD_PYTHON`: Explicitly force a Python executable path before repo/worktree venv discovery.
 - `VIRTUAL_ENV`: Standard activated virtual environment override respected before repo scanning.
+
+## Troubleshooting
+
+### `error: linker 'link.exe' not found`
+
+`build.ps1` automatically searches for Visual Studio Build Tools (`vcvars64.bat`) via `vswhere.exe`, skips Git's unrelated `link.exe`, and falls back to `x86_64-pc-windows-gnu` if MinGW-w64 `gcc` and that Rust target are installed.
+
+If a fresh Windows machine has neither linker, install the C++ Build Tools workload once and re-run `Launch_Native_Studio.bat`:
+
+```powershell
+winget install --id Microsoft.VisualStudio.2022.BuildTools --override "--wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+```
+
+Or install **MinGW-w64** and run `rustup target add x86_64-pc-windows-gnu`.
