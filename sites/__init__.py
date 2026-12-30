@@ -33,8 +33,10 @@ from sites.base import (
 )
 from sites.watcher import SubscriptionWatcher
 from sites.aniwatchtv_ro.adapter import AniwatchTvRoAdapter
+from sites.cinejoy_pk.adapter import CinejoyPkAdapter
 
 SiteRegistry.register(AniwatchTvRoAdapter(), replace=False)
+SiteRegistry.register(CinejoyPkAdapter(), replace=False)
 
 __all__ = [
     "DEFAULT_CHROME_USER_AGENT",
@@ -49,6 +51,7 @@ __all__ = [
     "SiteRegistry",
     "SubscriptionWatcher",
     "AniwatchTvRoAdapter",
+    "CinejoyPkAdapter",
     "detect_non_brave_channel",
     "extract_subtitles_from_m3u8",
     "get_token_ip_version",

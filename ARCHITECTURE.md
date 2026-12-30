@@ -310,6 +310,13 @@ stateDiagram-v2
     }
 ```
 
+#### [`sites/cinejoy_pk/`](sites/cinejoy_pk/__init__.py)
+Isolated adapter for `https://cinejoy.pk/` (SvelteKit + Vite SPA movie & TV portal backed by `api2.wing.st`, `subs2.wing.st`, and unencrypted fMP4 HLS streams; see [`cinejoy_research/CONSOLIDATED-RESEARCH.md`](cinejoy_research/CONSOLIDATED-RESEARCH.md)):
+- **[`config.py`](sites/cinejoy_pk/config.py)**: `CinejoyConfig` with `CINEJOY_BASE_URL` / `CINEJOY_DOMAINS` env overrides, `DEFAULT_DOMAINS` (`cinejoy.pk`, `www.cinejoy.pk`, `cinejoy.to`, `www.cinejoy.to`), `SERVERS_API_URL`, `SUBS_API_BASE_URL`, `TMDB_API_HOST`, and `AD_BLOCKLIST`.
+- **[`catalog.py`](sites/cinejoy_pk/catalog.py)**: `parse_cinejoy_url()` (`/watch/movie/<id>`, `/movie/<id>`, `/watch/tv/<id>/<season>/<episode>`, `/tv/<id>`, `/search/<query>`), `fetch_servers_list()`, `fetch_subtitles_payload()`, `derive_title_from_subtitles()`, and `extract_subtitles_from_payload()` (English-first, thumbnail filtering via `sites.base.is_non_subtitle`).
+- **[`extractor.py`](sites/cinejoy_pk/extractor.py)**: Playwright stream extractor (`browser_mode != "http_only"`) with non-Brave channel selection, `accept_downloads=False`, `permissions=[]`, popup auto-close, ad-route aborting, DoH `--host-resolver-rules` for `api.themoviedb.org`, `page.wait_for_timeout()` event pumping, disguised `image/jpeg` `#EXTM3U` manifest detection, strict `Referer: https://cinejoy.pk/` + `Origin: https://cinejoy.pk` headers (CDN origin returns `404`), subtitle merging, and clean `cloudflare_challenge=True` reporting on anti-bot gates.
+- **[`adapter.py`](sites/cinejoy_pk/adapter.py)**: `CinejoyPkAdapter(SiteAdapter)` auto-registered in [`sites/__init__.py`](sites/__init__.py) (`replace=False`).
+
 ---
 
 ## 4. Onboarding Any Future Researched Website (Zero Core Edits)
