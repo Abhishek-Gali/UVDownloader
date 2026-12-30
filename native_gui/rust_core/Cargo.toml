@@ -1,0 +1,14 @@
+[package]
+name = "uvd_native_core"
+version = "1.0.0"
+edition = "2021"
+description = "Native Rust core engine for Universal Video Downloader C# WPF Studio (venv discovery, port allocation, loopback HTTP, URL/cURL parsing, telemetry formatting)"
+
+[lib]
+name = "uvd_native_core"
+crate-type = ["cdylib", "rlib"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = "symbols"

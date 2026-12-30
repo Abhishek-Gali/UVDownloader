@@ -25,6 +25,9 @@ dist/
 *.exe
 .pytest_cache/
 .hallmark/
+native_gui/rust_core/target/
+native_gui/bin/
+native_studio_error.log
 
 ## Virtual environment ##
 venv/
